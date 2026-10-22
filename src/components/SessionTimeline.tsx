@@ -13,6 +13,8 @@ interface SessionTimelineProps {
   isPmPreOpen: boolean;
   amTickCount: number;
   pmTickCount: number;
+  isNonTradingDay?: boolean;
+  holidayName?: string;
 }
 
 export const SessionTimeline: React.FC<SessionTimelineProps> = ({
@@ -26,6 +28,8 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
   isPmPreOpen,
   amTickCount,
   pmTickCount,
+  isNonTradingDay,
+  holidayName,
 }) => {
   return (
     <div
@@ -96,7 +100,11 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
               </div>
 
               {/* Status Indicator Pill */}
-              {hasAmResult ? (
+              {isNonTradingDay ? (
+                <span className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
+                  <span>CLOSED</span>
+                </span>
+              ) : hasAmResult ? (
                 <span className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm shrink-0">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
                   <span>SETTLED</span>
@@ -126,7 +134,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
               </div>
               <div className="text-[10px] sm:text-[11px] text-slate-400 flex items-center justify-between gap-1 mt-0.5 min-w-0">
                 <span className="truncate">Settlement (11:31 MMT)</span>
-                {selectedSession === 'AM' && (
+                {!isNonTradingDay && selectedSession === 'AM' && (
                   <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-cyan-400 font-mono shrink-0">
                     ACTIVE
                   </span>
@@ -170,7 +178,11 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
               </div>
 
               {/* Status Indicator Pill */}
-              {hasPmResult ? (
+              {isNonTradingDay ? (
+                <span className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
+                  <span>CLOSED</span>
+                </span>
+              ) : hasPmResult ? (
                 <span className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm shrink-0">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
                   <span>SETTLED</span>
@@ -200,7 +212,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
               </div>
               <div className="text-[10px] sm:text-[11px] text-slate-400 flex items-center justify-between gap-1 mt-0.5 min-w-0">
                 <span className="truncate">Settlement (4:00 MMT)</span>
-                {selectedSession === 'PM' && (
+                {!isNonTradingDay && selectedSession === 'PM' && (
                   <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-purple-400 font-mono shrink-0">
                     ACTIVE
                   </span>
@@ -214,11 +226,25 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
       {/* 2. MARKET SESSION & TIMELINE — 2-COLUMN BASE GRID (Cards 1-4: 2 cols, Card 5: col-span-2) */}
       <div>
         <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2.5 flex items-center justify-between">
-          <span>5 Official Settlement Stages ({selectedSession} Timeline)</span>
-          <span className="text-[10px] font-mono text-cyan-400/90">2-Column Grid</span>
+          <span>{isNonTradingDay ? 'Market Status (ဈေးကွက်အခြေအနေ)' : `5 Official Settlement Stages (${selectedSession} Timeline)`}</span>
+          <span className="text-[10px] font-mono text-cyan-400/90">{isNonTradingDay ? 'HOLIDAY' : '2-Column Grid'}</span>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5">
+        {isNonTradingDay ? (
+          <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-6 text-center space-y-3">
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+              <Lock className="w-3.5 h-3.5 text-amber-400" />
+              <span>ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်သည်</span>
+            </div>
+            <div className="text-sm font-semibold text-white">
+              {holidayName ? `Official SET Market Holiday: ${holidayName}` : 'SET Market Holiday (ဈေးကွက်ပိတ်ရက်)'}
+            </div>
+            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+              စနေ၊ တနင်္ဂနွေနှင့် တရားဝင်ဈေးကွက်ရုံးပိတ်ရက်များတွင် SET အရောင်းအဝယ်မရှိသဖြင့် အချိန်ဇယားနှင့် ခန့်မှန်းချက်များ ရပ်နားထားပါသည်
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5">
           {selectedSession === 'AM' ? (
             <>
               {/* AM Stage 1: Pre-Open (Col 1) */}
@@ -299,7 +325,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-white truncate">Prediction Frozen</div>
-                  <div className="text-[10px] sm:text-[11px] text-amber-300 font-mono truncate">12:00:59 BKK</div>
+                  <div className="text-[10px] sm:text-[11px] text-amber-300 font-mono truncate">12:00:00 BKK</div>
                 </div>
                 <div className="text-[9px] sm:text-[10px] font-medium flex items-center gap-1 text-amber-400 pt-1 border-t border-slate-800/60 truncate">
                   <Lock className="w-3 h-3 shrink-0" />
@@ -394,7 +420,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-white truncate">Ensemble Tuning</div>
-                  <div className="text-[10px] sm:text-[11px] text-slate-300 truncate">T2 → 16:30 BKK</div>
+                  <div className="text-[10px] sm:text-[11px] text-slate-300 truncate">T2 → 16:00 BKK</div>
                 </div>
                 <div className="text-[9px] sm:text-[10px] font-medium flex items-center gap-1 text-purple-400 pt-1 border-t border-slate-800/60 truncate">
                   <Activity className="w-3 h-3 animate-pulse shrink-0" />
@@ -416,7 +442,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-white truncate">Prediction Frozen</div>
-                  <div className="text-[10px] sm:text-[11px] text-amber-300 font-mono truncate">16:29:59 BKK</div>
+                  <div className="text-[10px] sm:text-[11px] text-amber-300 font-mono truncate">16:00:00 BKK</div>
                 </div>
                 <div className="text-[9px] sm:text-[10px] font-medium flex items-center gap-1 text-amber-400 pt-1 border-t border-slate-800/60 truncate">
                   <Lock className="w-3 h-3 shrink-0" />
@@ -455,6 +481,7 @@ export const SessionTimeline: React.FC<SessionTimelineProps> = ({
             </>
           )}
         </div>
+        )}
       </div>
     </div>
   );

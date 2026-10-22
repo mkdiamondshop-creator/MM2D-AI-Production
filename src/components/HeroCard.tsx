@@ -10,6 +10,8 @@ interface HeroCardProps {
   isNonTradingDay: boolean;
   marketStatusText: string;
   isMarketOpen: boolean;
+  holidayName?: string;
+  isWeekend?: boolean;
 }
 
 export const HeroCard: React.FC<HeroCardProps> = ({
@@ -20,6 +22,8 @@ export const HeroCard: React.FC<HeroCardProps> = ({
   isNonTradingDay,
   marketStatusText,
   isMarketOpen,
+  holidayName,
+  isWeekend,
 }) => {
   const formattedDate = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Bangkok',
@@ -68,7 +72,13 @@ export const HeroCard: React.FC<HeroCardProps> = ({
             {isNonTradingDay ? (
               <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold bg-amber-500/25 text-amber-300 border border-amber-500/50 backdrop-blur-md shadow-lg shadow-black/40">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                <span>NON-TRADING DAY (ပိတ်ရက်)</span>
+                <span>
+                  {holidayName
+                    ? `NON-TRADING DAY (${holidayName} - ယနေ့ ဈေးကွက်ပိတ်ရက်)`
+                    : isWeekend
+                    ? 'NON-TRADING DAY (စနေ၊ တနင်္ဂနွေ ပိတ်ရက်)'
+                    : 'NON-TRADING DAY (ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်သည်)'}
+                </span>
               </div>
             ) : (
               <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold bg-emerald-500/25 text-emerald-300 border border-emerald-500/50 backdrop-blur-md shadow-lg shadow-black/40">

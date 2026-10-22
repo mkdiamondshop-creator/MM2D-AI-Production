@@ -115,7 +115,33 @@ export default function App() {
     try {
       const todayBkk = TimezoneContract.toBangkok(new Date()).dateStr;
 
-      // 1. Fetch latest confirmed recent official results from ThaiStock2D /2d_result API
+      // 1. Authoritative Live Feed & Official SET Holiday Check FIRST
+      let isHolidayOrMarketClosed = false;
+      try {
+        const liveRes = await globalLiveSourceAdapter.getLiveMarketSnapshot(todayBkk);
+        if (liveRes.success && liveRes.snapshot && liveRes.snapshot.date === todayBkk && liveRes.snapshot.quality !== 'LIVE_DATA_STALE') {
+          setLiveSnapshot(liveRes.snapshot);
+          setLiveSourceStatus('SUCCESS');
+          globalLiveObservationBuffer.ingestSnapshot(liveRes.snapshot, new Date());
+        } else {
+          setLiveSnapshot(null);
+          setLiveSourceStatus(liveRes.status);
+          if (liveRes.status === 'MARKET_CLOSED') {
+            isHolidayOrMarketClosed = true;
+          }
+        }
+      } catch {
+        setLiveSnapshot(null);
+        setLiveSourceStatus('INSUFFICIENT_LIVE_DATA');
+      }
+
+      // Check calendar for today
+      const calCheck = MarketCalendar.isTradingDay(todayBkk);
+      if (!calCheck.isTradingDay) {
+        isHolidayOrMarketClosed = true;
+      }
+
+      // 2. Fetch latest confirmed recent official results from ThaiStock2D /2d_result API
       try {
         const recentOfficial = await globalOfficialResultAdapter.getRecentOfficialResults(30);
         if (recentOfficial && recentOfficial.length > 0) {
@@ -125,14 +151,16 @@ export default function App() {
         console.warn('Recent official results fetch notice:', recentErr);
       }
 
-      // 2. Fetch and synchronize official settlement results from ThaiStock2D for current market date
-      try {
-        await globalOfficialResultAdapter.syncOfficialResults(todayBkk);
-      } catch (officialErr) {
-        console.warn('Official Result API sync notice:', officialErr);
+      // 3. Fetch and synchronize official settlement results from ThaiStock2D for current market date (only if not holiday)
+      if (!isHolidayOrMarketClosed) {
+        try {
+          await globalOfficialResultAdapter.syncOfficialResults(todayBkk);
+        } catch (officialErr) {
+          console.warn('Official Result API sync notice:', officialErr);
+        }
       }
 
-      // 3. Query verified storage records, stats, and checkpoints
+      // 4. Query verified storage records, stats, and checkpoints
       const [fetchedStats, fetchedCheckpoints, fetchedRecords, fetchedLogs] = await Promise.all([
         globalDatasetStorage.getStats(),
         globalDatasetStorage.getDualCheckpoints(),
@@ -144,28 +172,32 @@ export default function App() {
       setRecords(fetchedRecords);
       setAuditLogs(fetchedLogs);
 
-      // 4. Hydrate authentic LiveObservationBuffer from D1 server-side collector
-      try {
-        const storedObservations = await globalDatasetStorage.queryLiveObservations({ date: todayBkk });
-        if (storedObservations && storedObservations.length > 0) {
-          globalLiveObservationBuffer.hydrateObservations(storedObservations);
+      // 5. Hydrate authentic LiveObservationBuffer from D1 server-side collector
+      if (!isHolidayOrMarketClosed) {
+        try {
+          const storedObservations = await globalDatasetStorage.queryLiveObservations({ date: todayBkk });
+          if (storedObservations && storedObservations.length > 0) {
+            globalLiveObservationBuffer.hydrateObservations(storedObservations);
+          }
+        } catch (hydrateErr) {
+          console.warn('Live observations hydration notice:', hydrateErr);
         }
-      } catch (hydrateErr) {
-        console.warn('Live observations hydration notice:', hydrateErr);
       }
 
-      // 4b. Hydrate authentic server-side V2 predictions & lock snapshots from D1
-      try {
-        const storedPredictions = await globalDatasetStorage.queryV2Predictions({ date: todayBkk });
-        if (storedPredictions && storedPredictions.length > 0) {
-          const shadowRecords = storedPredictions.map(v2PredictionRecordToShadowRecord);
-          globalShadowTracker.hydrateRecords(shadowRecords);
+      // 6. Hydrate authentic server-side V2 predictions & lock snapshots from D1 (suppressed on holidays)
+      if (!isHolidayOrMarketClosed) {
+        try {
+          const storedPredictions = await globalDatasetStorage.queryV2Predictions({ date: todayBkk });
+          if (storedPredictions && storedPredictions.length > 0) {
+            const shadowRecords = storedPredictions.map(v2PredictionRecordToShadowRecord);
+            globalShadowTracker.hydrateRecords(shadowRecords);
+          }
+        } catch (predHydrateErr) {
+          console.warn('Server-side predictions hydration notice:', predHydrateErr);
         }
-      } catch (predHydrateErr) {
-        console.warn('Server-side predictions hydration notice:', predHydrateErr);
       }
 
-      // 4c. Synchronize 1-week Top-10 HIT/MISS tracking from existing predictions and verified settlements
+      // 7. Synchronize 1-week Top-10 HIT/MISS tracking from existing predictions and verified settlements
       try {
         const storedPredictions = await globalDatasetStorage.queryV2Predictions({ limit: 50 });
         const allRecordedShadow = globalShadowTracker.getAllRecordedSessions();
@@ -212,22 +244,6 @@ export default function App() {
         globalSetLastDigitObservationTracker.syncFromOfficialSettlements(fetchedRecords);
       } catch (hitMissErr) {
         console.warn('HIT/MISS sync notice:', hitMissErr);
-      }
-
-      // 5. Supplemental client polling (Safe secondary source; do not depend on it)
-      try {
-        const liveRes = await globalLiveSourceAdapter.getLiveMarketSnapshot(todayBkk);
-        if (liveRes.success && liveRes.snapshot && liveRes.snapshot.date === todayBkk && liveRes.snapshot.quality !== 'LIVE_DATA_STALE') {
-          setLiveSnapshot(liveRes.snapshot);
-          setLiveSourceStatus('SUCCESS');
-          globalLiveObservationBuffer.ingestSnapshot(liveRes.snapshot);
-        } else {
-          setLiveSnapshot(null);
-          setLiveSourceStatus(liveRes.status);
-        }
-      } catch {
-        setLiveSnapshot(null);
-        setLiveSourceStatus('INSUFFICIENT_LIVE_DATA');
       }
     } catch (err: any) {
       setError(err?.message || 'Failed to load live data');
@@ -299,22 +315,22 @@ export default function App() {
       globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(amPreRecord);
     }
     if (liveSnapshot && liveSnapshot.date === bangkokDateStr && liveSnapshot.time >= '10:00:00' && liveSnapshot.time <= '12:00:00') {
-      globalLiveObservationBuffer.ingestSnapshot(liveSnapshot);
+      globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
     }
     const buffered = globalLiveObservationBuffer.getEngineFeed('AM', bangkokDateStr);
     return buffered.length > 0 ? buffered : undefined;
-  }, [amPreRecord, liveSnapshot, bangkokDateStr, records]);
+  }, [amPreRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
 
   const pmLiveFeed = React.useMemo(() => {
     if (pmPreRecord) {
       globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(pmPreRecord);
     }
     if (liveSnapshot && liveSnapshot.date === bangkokDateStr && liveSnapshot.time >= '14:00:00' && liveSnapshot.time <= '16:00:00') {
-      globalLiveObservationBuffer.ingestSnapshot(liveSnapshot);
+      globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
     }
     const buffered = globalLiveObservationBuffer.getEngineFeed('PM', bangkokDateStr);
     return buffered.length > 0 ? buffered : undefined;
-  }, [pmPreRecord, liveSnapshot, bangkokDateStr, records]);
+  }, [pmPreRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
 
   // DataSufficiencyGate Evaluation for AM & PM
   const amSufficiency = React.useMemo(() => {
@@ -417,6 +433,8 @@ export default function App() {
   // Automatic Lock Cutoff Snapshot Freeze
   useEffect(() => {
     if (!records || records.length === 0 || isNonTradingDay) return;
+    const check = MarketCalendar.isTradingDay(bangkokDateStr, records, bangkokDateStr);
+    if (!check.isTradingDay) return;
     if (isAmLocked) {
       const existing = globalShadowTracker.getEvaluation(bangkokDateStr, 'AM');
       if (!existing || !existing.isFrozenAtLock) {
@@ -433,6 +451,8 @@ export default function App() {
 
   const getV2RecordForSession = (session: MarketSession) => {
     if (!records || records.length === 0 || isNonTradingDay) return null;
+    const dayCheck = MarketCalendar.isTradingDay(bangkokDateStr, records, bangkokDateStr);
+    if (!dayCheck.isTradingDay) return null;
 
     const isLocked = session === 'AM' ? isAmLocked : isPmLocked;
     const isPreOpen = session === 'AM' ? isAmPreOpen : isPmPreOpen;
@@ -441,6 +461,7 @@ export default function App() {
     const settlementRecord = session === 'AM' ? amResultRecord : pmResultRecord;
 
     // Server-Side First: Check if server-side prediction exists from D1
+    if (isNonTradingDay) return null;
     const serverTracked = globalShadowTracker.getEvaluation(bangkokDateStr, session);
     if (serverTracked) {
       if (settlementRecord && settlementRecord.twod) {
@@ -682,7 +703,7 @@ export default function App() {
   );
 
   const marketStatusText = isNonTradingDay
-    ? 'MARKET CLOSED (ပိတ်ရက်)'
+    ? (tradingDayEval.holidayName ? `${tradingDayEval.holidayName} (ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်သည်)` : 'ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်သည် (MARKET CLOSED)')
     : isAmPreOpen
     ? 'AM PRE-OPEN (ဈေးကွက်ကြို)'
     : isPmPreOpen && bangkokTimeStr > '12:30:00' && bangkokTimeStr < '14:00:00'
@@ -788,6 +809,8 @@ export default function App() {
               isNonTradingDay={isNonTradingDay}
               marketStatusText={marketStatusText}
               isMarketOpen={isBkkMarketOpen}
+              holidayName={tradingDayEval.holidayName}
+              isWeekend={MarketCalendar.isWeekend(bangkokDateStr)}
             />
 
             {/* B & C. AM / PM Session Selector + Market Session Timeline */}

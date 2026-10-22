@@ -93,6 +93,11 @@ export class LockEngine {
       return false;
     }
 
+    // On holidays/weekends, no current-day prediction lock should activate
+    if (!MarketCalendar.isTradingDay(targetDate).isTradingDay) {
+      return false;
+    }
+
     // Today's session: Check exact cutoff seconds
     const cutoff = PREDICTION_CUTOFFS[session];
     const cutoffSeconds = cutoff.hour * 3600 + cutoff.minute * 60; // AM: 12*3600=43200, PM: 16*3600=57600

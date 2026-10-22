@@ -712,6 +712,10 @@ export class AutoWeightedV2Engine {
         };
       }
 
+      const v3Cand = v3Output.candidates.find((c) => c.twod === twod);
+      const setDigit = v3Cand ? v3Cand.setDigit : parseInt(twod[0], 10);
+      const valueDigit = v3Cand ? v3Cand.valueDigit : parseInt(twod[1], 10);
+
       candidates.push({
         rank: 0,
         twod,
@@ -720,6 +724,10 @@ export class AutoWeightedV2Engine {
         engineSupports,
         dominantEngine,
         consensusCount,
+        setDigit,
+        valueDigit,
+        attribution: v3Cand?.attribution,
+        v3Attribution: v3Cand?.attribution,
       });
     }
 
@@ -778,6 +786,12 @@ export class AutoWeightedV2Engine {
       auditDetails,
       inputIntegrityHash: computeProbabilityHash(normEnsembleProbs),
       distributionHash: computeProbabilityHash(normEnsembleProbs),
+      v3Output,
+      v3Weights: v3Output.weights,
+      v3TrajectoryFeatures: {
+        set: v3Output.setTrajectoryFeatures,
+        val: v3Output.valTrajectoryFeatures,
+      },
     };
   }
 

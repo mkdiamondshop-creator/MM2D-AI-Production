@@ -323,6 +323,7 @@ export async function executeLiveCollectionCycle(
       }
 
       let payload: {
+        server_time?: string | null;
         live?: {
           set?: string | number | null;
           value?: string | number | null;
@@ -364,13 +365,73 @@ export async function executeLiveCollectionCycle(
         };
       }
 
-      if (typeof liveObj.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(liveObj.date.trim())) {
-        liveDateStr = liveObj.date.trim();
+      const rawTime = (liveObj.time && typeof liveObj.time === 'string' ? liveObj.time.trim() : '');
+      if (!rawTime) {
+        return {
+          success: false,
+          status: 'INSUFFICIENT_LIVE_DATA',
+          message: 'Missing or empty timestamp in ThaiStock2D /live payload',
+        };
       }
-      if (typeof liveObj.time === 'string' && /^\d{2}:\d{2}(:\d{2})?$/.test(liveObj.time.trim())) {
-        liveTimeStr = liveObj.time.trim().length === 5 ? `${liveObj.time.trim()}:00` : liveObj.time.trim();
+
+      let bkkNormalized: { dateStr: string; timeStr: string; isoString: string };
+
+      if (rawTime.includes('+') || rawTime.endsWith('Z')) {
+        bkkNormalized = TimezoneContract.toBangkok(rawTime);
+      } else {
+        let providerDateStr = (liveObj.date && typeof liveObj.date === 'string' ? liveObj.date.trim() : '');
+        let providerTimeStr = '';
+
+        if (rawTime.includes(' ')) {
+          const parts = rawTime.split(' ');
+          if (/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
+            providerDateStr = parts[0];
+          }
+          providerTimeStr = parts[1];
+        } else if (rawTime.includes('T')) {
+          const parts = rawTime.split('T');
+          if (/^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
+            providerDateStr = parts[0];
+          }
+          providerTimeStr = parts[1].slice(0, 8);
+        } else if (/^\d{2}:\d{2}(:\d{2})?$/.test(rawTime)) {
+          providerTimeStr = rawTime;
+        }
+
+        if (!providerDateStr && payload.server_time && typeof payload.server_time === 'string' && payload.server_time.includes(' ')) {
+          const stParts = payload.server_time.trim().split(' ');
+          if (/^\d{4}-\d{2}-\d{2}$/.test(stParts[0])) {
+            providerDateStr = stParts[0];
+          }
+        }
+
+        if (!providerDateStr) {
+          providerDateStr = date;
+        }
+
+        if (providerTimeStr.length === 5 && /^\d{2}:\d{2}$/.test(providerTimeStr)) {
+          providerTimeStr = `${providerTimeStr}:00`;
+        } else if (providerTimeStr.length > 8) {
+          providerTimeStr = providerTimeStr.slice(0, 8);
+        }
+
+        if (!/^\d{2}:\d{2}:\d{2}$/.test(providerTimeStr) || !/^\d{4}-\d{2}-\d{2}$/.test(providerDateStr)) {
+          return {
+            success: false,
+            status: 'SCHEMA_ERROR',
+            message: `Malformed timestamp received from provider: "${rawTime}"`,
+          };
+        }
+
+        // Provider emits Myanmar Time (Asia/Yangon, UTC+6:30).
+        // Convert to canonical Bangkok market time (UTC+7) exactly once via TimezoneContract.
+        const providerIso = `${providerDateStr}T${providerTimeStr}+06:30`;
+        bkkNormalized = TimezoneContract.toBangkok(providerIso);
       }
-      liveTimestamp = `${liveDateStr}T${liveTimeStr}+07:00`;
+
+      liveDateStr = bkkNormalized.dateStr;
+      liveTimeStr = bkkNormalized.timeStr;
+      liveTimestamp = bkkNormalized.isoString;
     } catch (fetchErr) {
       return {
         success: false,

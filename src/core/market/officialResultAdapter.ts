@@ -3,6 +3,7 @@ import { parseAndVerify2DResult } from '../integrity/parser';
 import { VerifiedMarketRecord, RawThaiStockResultDateGroup } from '../../types/market';
 import { globalDatasetStorage } from '../storage/storageAbstraction';
 import { globalShadowTracker } from '../prediction/autoWeightedV2ShadowTracker';
+import { MarketCalendar } from './marketCalendar';
 
 export type OfficialResultStatus =
   | 'CONFIRMED'

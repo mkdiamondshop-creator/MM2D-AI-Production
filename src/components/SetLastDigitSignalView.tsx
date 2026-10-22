@@ -122,20 +122,17 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
     const isBeforeOpen = isToday && clock.timeStr < openTime;
     const isPastLock = (isToday && clock.timeStr >= lockTime) || (targetDate < clock.dateStr);
 
-    const latestLive = liveObservations.length > 0
-      ? liveObservations[liveObservations.length - 1].set
-      : (liveSnapshot && liveSnapshot.date === targetDate && typeof liveSnapshot.setNumeric === 'number' && liveSnapshot.setNumeric >= 100
-          ? liveSnapshot.setNumeric
-          : null);
-    const observationCount = Math.max(liveObservations.length, latestLive !== null ? 1 : 0);
+    const acceptedObservations = liveObservations;
+    const observationCount = acceptedObservations.length;
+    const acceptedLiveSet = observationCount > 0 ? acceptedObservations[observationCount - 1].set : null;
 
     // If authoritative server signal is available from Cloudflare Worker, consume it directly
     if (serverSignal) {
       // If serverSignal is locked, use its frozen candidates.
       // If serverSignal is not locked, strictly output [] candidates before lock!
       const candidates = serverSignal.isLocked ? (serverSignal.candidates || []) : [];
-      const liveSet = serverSignal.liveSetObserved !== null ? serverSignal.liveSetObserved : latestLive;
-      const obsCount = Math.max(serverSignal.liveObservationCount || 0, observationCount);
+      const liveSet = serverSignal.liveSetObserved !== null ? serverSignal.liveSetObserved : acceptedLiveSet;
+      const obsCount = serverSignal.liveObservationCount ?? observationCount;
       return {
         status: serverSignal.status,
         isLocked: serverSignal.isLocked,
@@ -183,12 +180,14 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
         isLocked: false,
         candidates: [],
         candidateCount: 0,
-        liveSetObserved: latestLive,
+        liveSetObserved: acceptedLiveSet,
         liveObservationCount: observationCount,
         distribution: Array.from({ length: 10 }, (_, i) => ({ digit: String(i), probability: 0.1 })),
         evidenceSummary: {
           confidenceLevel: 'BALANCED',
-          rationale: `Analyzing live SET observations. Candidate digits freeze at ${lockTimeString} BKK.`,
+          rationale: observationCount > 0
+            ? `Analyzing ${observationCount} live SET observation${observationCount === 1 ? '' : 's'}. Candidate digits freeze at ${lockTimeString} BKK.`
+            : `Awaiting verified intraday ticks. Candidate digits freeze at ${lockTimeString} BKK.`,
         },
       };
     }
@@ -198,7 +197,7 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
       targetDate,
       session: eligibleSession,
       historicalRecords: records,
-      liveObservations,
+      liveObservations: acceptedObservations,
       currentTime,
     });
 
@@ -207,12 +206,12 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
       isLocked: true,
       candidates: localPred.candidates,
       candidateCount: localPred.candidateCount,
-      liveSetObserved: localPred.liveSetObserved !== null ? localPred.liveSetObserved : latestLive,
-      liveObservationCount: Math.max(localPred.liveObservationCount, observationCount),
+      liveSetObserved: localPred.liveSetObserved !== null ? localPred.liveSetObserved : acceptedLiveSet,
+      liveObservationCount: localPred.liveObservationCount,
       distribution: localPred.distribution,
       evidenceSummary: localPred.evidenceSummary,
     };
-  }, [targetDate, eligibleSession, serverSignal, currentTime, liveObservations, records, lockTimeString, liveSnapshot]);
+  }, [targetDate, eligibleSession, serverSignal, currentTime, liveObservations, records, lockTimeString]);
 
   const [observationSummary, setObservationSummary] = useState<SetLastDigitObservationSummary>(() =>
     globalSetLastDigitObservationTracker.getSummary()
@@ -535,10 +534,12 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
                 Pre-Lock SET Observations Analyzed
               </div>
               <div className="text-xl font-black font-mono text-emerald-400">
-                {signalResult.liveObservationCount} Ticks
+                {signalResult.liveObservationCount} {signalResult.liveObservationCount === 1 ? 'Tick' : 'Ticks'}
               </div>
               <div className="text-[10px] text-slate-500">
-                Post-lock ticks strictly dropped
+                {signalResult.liveObservationCount === 0
+                  ? 'Awaiting verified intraday ticks'
+                  : 'Post-lock ticks strictly dropped'}
               </div>
             </div>
           </div>

@@ -60,24 +60,24 @@ export async function runStep47Tests(): Promise<boolean> {
   }
 
   const dataset = createMockHistoricalRecords(60, '2025-01-01');
-  const targetDate = '2025-02-15';
+  const targetDate = '2025-02-14';
 
   // --- TEST 1: Exact Final Cutoff Timing (AM 11:30 MMT / 12:00 BKK, PM 15:30 MMT / 16:00 BKK) ---
   console.log('--- TEST 1: Lock Cutoff Invariant ---');
   // 11:59:59 BKK (UTC 04:59:59) -> AM Unlocked
-  const amBefore = new Date('2025-02-15T04:59:59Z');
+  const amBefore = new Date('2025-02-14T04:59:59Z');
   assert(!LockEngine.isSessionLocked(targetDate, 'AM', amBefore), 'AM is unlocked at 11:59:59 BKK (11:29:59 MMT)');
 
   // 12:00:00 BKK (UTC 05:00:00) -> AM Locked
-  const amLock = new Date('2025-02-15T05:00:00Z');
+  const amLock = new Date('2025-02-14T05:00:00Z');
   assert(LockEngine.isSessionLocked(targetDate, 'AM', amLock), 'AM is locked at 12:00:00 BKK (11:30:00 MMT)');
 
   // 15:59:59 BKK (UTC 08:59:59) -> PM Unlocked
-  const pmBefore = new Date('2025-02-15T08:59:59Z');
+  const pmBefore = new Date('2025-02-14T08:59:59Z');
   assert(!LockEngine.isSessionLocked(targetDate, 'PM', pmBefore), 'PM is unlocked at 15:59:59 BKK (15:29:59 MMT)');
 
   // 16:00:00 BKK (UTC 09:00:00) -> PM Locked
-  const pmLock = new Date('2025-02-15T09:00:00Z');
+  const pmLock = new Date('2025-02-14T09:00:00Z');
   assert(LockEngine.isSessionLocked(targetDate, 'PM', pmLock), 'PM is locked at 16:00:00 BKK (15:30:00 MMT)');
 
   // --- TEST 2: Freezing and Persistence of All Required Ensemble Fields ---
@@ -122,7 +122,7 @@ export async function runStep47Tests(): Promise<boolean> {
   ];
 
   // Request prediction after lock with the mutated feed
-  const postLockTime = new Date('2025-02-15T05:00:05Z'); // 12:00:05 BKK
+  const postLockTime = new Date('2025-02-14T05:00:05Z'); // 12:00:05 BKK
   const postLockSnapshot = AutoWeightedV2ShadowValidator.getOrFreezeShadowPrediction(
     dataset,
     targetDate,

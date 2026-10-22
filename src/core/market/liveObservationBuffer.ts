@@ -129,9 +129,21 @@ export class LiveObservationBuffer {
     // 7. Clock Skew and Staleness Check (if timestamp provided)
     const nowBkk = TimezoneContract.toBangkok(currentBangkokTime || new Date());
     const nowMs = nowBkk.epochMillis;
-    const tsStr = raw.timestamp || `${raw.date}T${cleanTime}+07:00`;
-    const obsDate = new Date(tsStr);
-    const obsMs = obsDate.getTime();
+
+    // Resolve observation instant in canonical Bangkok time
+    let obsMs: number;
+    let tsStr: string;
+
+    if (raw.timestamp && (raw.timestamp.includes('+') || raw.timestamp.endsWith('Z'))) {
+      const bkk = TimezoneContract.toBangkok(raw.timestamp);
+      obsMs = bkk.epochMillis;
+      tsStr = bkk.isoString;
+    } else {
+      tsStr = `${raw.date}T${cleanTime}+07:00`;
+      const bkk = TimezoneContract.toBangkok(tsStr);
+      obsMs = bkk.epochMillis;
+    }
+
     const isStored = raw.source?.startsWith('D1') || raw.source?.startsWith('STORED') || raw.source?.startsWith('HISTORICAL');
 
     if (!Number.isNaN(obsMs)) {

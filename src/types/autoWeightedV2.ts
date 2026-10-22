@@ -60,6 +60,10 @@ export interface AutoWeightedV2Candidate extends PredictionCandidate {
   engineSupports: Record<AutoWeightedV2ComponentModelId, EngineCandidateSupport>;
   dominantEngine: AutoWeightedV2ComponentModelId;
   consensusCount: number; // Number of engines with this candidate in their Top 10
+  setDigit?: number;
+  valueDigit?: number;
+  attribution?: any;
+  v3Attribution?: any;
 }
 
 /**
@@ -152,6 +156,9 @@ export interface AutoWeightedV2Output {
   auditDetails: string;
   inputIntegrityHash: string;
   distributionHash: string;
+  v3Output?: any;
+  v3Weights?: any;
+  v3TrajectoryFeatures?: any;
 }
 
 /**
@@ -375,6 +382,7 @@ export interface ShadowSessionRecord {
   liveObservationSnapshot?: readonly { time: string; set: number; value: number; timestamp?: string }[];
   engineWeights?: Record<AutoWeightedV2ComponentModelId, number>;
   integrityHash?: string;
+  v3Output?: any;
   immutableV2Output: {
     probabilities: readonly number[]; // 100 probabilities
     top1?: string; // Top Candidate (#1)
@@ -386,6 +394,7 @@ export interface ShadowSessionRecord {
     entropy: number;
     liveObservationSnapshot?: readonly { time: string; set: number; value: number; timestamp?: string }[];
     integrityHash?: string;
+    v3Output?: any;
   };
   settlementComparison: {
     actualSettlement2D: string;

@@ -3,6 +3,7 @@ import { ShadowSessionRecord, QualityGateEvaluationResult } from '../../types/au
 import { AutoWeightedV2ShadowValidator } from './autoWeightedV2ShadowValidator';
 import { AutoWeightedV2QualityGate } from './autoWeightedV2QualityGate';
 import { LiveObservationBuffer } from '../market/liveObservationBuffer';
+import { MarketCalendar } from '../market/marketCalendar';
 
 const STORAGE_KEY = 'MM2D_SHADOW_AUTO_TRACKING_V2';
 
@@ -137,6 +138,10 @@ export class AutoWeightedV2ShadowTracker {
       return existing;
     }
 
+    const tradingDayEval = MarketCalendar.isTradingDay(targetDate, allRecords);
+    if (!tradingDayEval.isTradingDay) {
+      return null as any;
+    }
     const frozen = AutoWeightedV2ShadowValidator.getOrFreezeShadowPrediction(
       allRecords,
       targetDate,

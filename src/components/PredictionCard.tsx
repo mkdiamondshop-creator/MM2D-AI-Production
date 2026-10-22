@@ -109,7 +109,7 @@ export const PredictionCard: React.FC<PredictionCardProps> = ({
               --
             </div>
             <p className="text-xs text-slate-400">
-              {isNonTradingDay ? 'စတော့ဈေးကွက် ပိတ်ရက်ဖြစ်ပါသည်' : 'စတော့ဈေးကွက်ဖွင့်ချိန်ကို စောင့်ဆိုင်းနေပါသည်'}
+              {isNonTradingDay ? 'ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်ပါသည် (ခန့်မှန်းချက် ထုတ်ပြန်ခြင်းမရှိပါ)' : 'စတော့ဈေးကွက်ဖွင့်ချိန်ကို စောင့်ဆိုင်းနေပါသည်'}
             </p>
           </div>
         </div>
@@ -179,24 +179,31 @@ export const PredictionCard: React.FC<PredictionCardProps> = ({
               )}
             </div>
 
-            {/* Engine metadata & Consensus */}
+            {/* MM2D V3 Architecture Metadata */}
             {top1Candidate && (
               <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-4 space-y-2.5 min-w-[220px]">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Algorithm Consensus
+                <div className="text-[11px] font-bold uppercase tracking-wider text-cyan-400">
+                  MM2D V3 Architecture
                 </div>
 
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Dominant Engine:</span>
+                  <span className="text-slate-400">SET Settlement Digit:</span>
                   <span className="font-semibold text-cyan-300 font-mono">
-                    {dominantEngine}
+                    .{top1Candidate.setDigit ?? (top1 ? top1[0] : '-')} (Decimal)
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Engine Agreement:</span>
+                  <span className="text-slate-400">Value Settlement Digit:</span>
+                  <span className="font-semibold text-purple-300 font-mono">
+                    {top1Candidate.valueDigit ?? (top1 ? top1[1] : '-')}. (Integer)
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Model Engine:</span>
                   <span className="font-semibold text-emerald-400 font-mono">
-                    {consensusCount}/4 Engines
+                    Mm2dV3PredictionEngine
                   </span>
                 </div>
 

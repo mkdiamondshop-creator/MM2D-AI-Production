@@ -12,6 +12,7 @@ import { AutoWeightedV2Engine, computeProbabilityHash } from './autoWeightedV2En
 import { FeatureEngine } from './featureEngine';
 import { PredictionEngine } from './predictionEngine';
 import { LockEngine } from './lockEngine';
+import { MarketCalendar } from '../market/marketCalendar';
 import { LiveObservationBuffer } from '../market/liveObservationBuffer';
 
 /**
@@ -103,6 +104,13 @@ export class AutoWeightedV2ShadowValidator {
     const lockBoundaryTime = session === 'AM' ? '12:00:00' : '16:00:00';
     const settlementTime = session === 'AM' ? '12:01:00' : '16:30:00';
 
+    // 0. Trading Day Gate: Never calculate or freeze predictions on non-trading days / holidays
+    const bkkCurrent = LockEngine.getBangkokTime(currentBangkokTime);
+    const tradingDayEval = MarketCalendar.isTradingDay(targetDate, allRecords, bkkCurrent.dateStr);
+    if (!tradingDayEval.isTradingDay) {
+      throw new Error(`Cannot generate or freeze prediction on non-trading day (${targetDate}): ${tradingDayEval.reason}`);
+    }
+
     const isLocked = LockEngine.isSessionLocked(targetDate, session, currentBangkokTime);
 
     // If session is locked and already frozen, return the immutable frozen snapshot immediately
@@ -166,6 +174,7 @@ export class AutoWeightedV2ShadowValidator {
       liveObservationSnapshot: Object.freeze(feedArray.map((f) => ({ ...f }))),
       engineWeights: Object.freeze({ ...v2Output.weights }),
       integrityHash: immutabilityHash,
+      v3Output: v2Output.v3Output,
       immutableV2Output: {
         probabilities: Object.freeze([...v2Output.probabilities]),
         top1: v2Output.top1,
@@ -177,6 +186,7 @@ export class AutoWeightedV2ShadowValidator {
         entropy: v2Output.entropy,
         liveObservationSnapshot: Object.freeze(feedArray.map((f) => ({ ...f }))),
         integrityHash: immutabilityHash,
+        v3Output: v2Output.v3Output,
       },
       settlementComparison: null,
       immutabilityHash,

@@ -1,5 +1,6 @@
 import { MarketSession } from '../../types/market';
 import { SESSION_SCHEDULES } from './marketOpenGate';
+import { MarketCalendar } from './marketCalendar';
 import { TimezoneContract } from './timezoneUtils';
 import { LiveObservation, LiveObservationBuffer } from './liveObservationBuffer';
 
@@ -77,6 +78,22 @@ export class DataSufficiencyGate {
     const observationCount = observations.length;
     const latestObservation = observationCount > 0 ? observations[observationCount - 1] : null;
 
+    // RULE 0: Non-Trading Day / Market Holiday Gate
+    const tradingDayEval = MarketCalendar.isTradingDay(targetDate);
+    if (!tradingDayEval.isTradingDay) {
+      return {
+        state: 'AWAITING_DATA',
+        session,
+        targetDate,
+        observationCount: 0,
+        latestObservation: null,
+        reason: tradingDayEval.reason,
+        isPredictionPermitted: false,
+        isEarlyPredictionReady: false,
+        isRefining: false,
+        isLocked: false,
+      };
+    }
     // RULE 1: LOCKED
     // If official result is available, session is locked
     if (hasOfficialResult) {

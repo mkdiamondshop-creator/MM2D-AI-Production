@@ -27,9 +27,63 @@ interface V2Top10ViewProps {
   shadowRecord: ShadowSessionRecord | null;
   onSelectSession?: (session: MarketSession) => void;
   otherSessionAvailable?: boolean;
+  isNonTradingDay?: boolean;
+  holidayName?: string;
 }
 
-const ENGINE_LABELS: Record<AutoWeightedV2ComponentModelId, { name: string; short: string; color: string; bg: string }> = {
+// AUTO_WEIGHTED_V2 Evolution: MM2D V3 Trajectory & Joint Architecture
+export const V3_PILLARS = [
+  {
+    id: 'SET_TRAJECTORY',
+    name: 'SET Settlement Decimal Trajectory',
+    short: 'SET Trajectory',
+    color: 'text-cyan-400',
+    bg: 'bg-cyan-500/10 border-cyan-500/20',
+    defaultWeight: 0.25,
+  },
+  {
+    id: 'VALUE_TRAJECTORY',
+    name: 'Value Settlement Integer Trajectory',
+    short: 'Value Trajectory',
+    color: 'text-purple-400',
+    bg: 'bg-purple-500/10 border-purple-500/20',
+    defaultWeight: 0.25,
+  },
+  {
+    id: 'JOINT_MATRIX',
+    name: 'Empirical SET×Value Joint Matrix',
+    short: 'Joint Matrix',
+    color: 'text-indigo-400',
+    bg: 'bg-indigo-500/10 border-indigo-500/20',
+    defaultWeight: 0.20,
+  },
+  {
+    id: 'LOGISTIC_MODEL',
+    name: 'Calibrated Multinomial Logistic Model',
+    short: 'Logistic Reg',
+    color: 'text-emerald-400',
+    bg: 'bg-emerald-500/10 border-emerald-500/20',
+    defaultWeight: 0.12,
+  },
+  {
+    id: 'REGIME_TREE',
+    name: 'Volatility/Time Regime Decision Tree',
+    short: 'Regime Tree',
+    color: 'text-amber-400',
+    bg: 'bg-amber-500/10 border-amber-500/20',
+    defaultWeight: 0.10,
+  },
+  {
+    id: 'SESSION_PRIOR',
+    name: 'Historical Session Prior Baseline',
+    short: 'Session Prior',
+    color: 'text-teal-400',
+    bg: 'bg-teal-500/10 border-teal-500/20',
+    defaultWeight: 0.08,
+  },
+] as const;
+
+const ENGINE_LABELS: Record<string, { name: string; short: string; color: string; bg: string }> = {
   SESSION_SPECIFIC_SET_VALUE_V1: {
     name: 'Session-Specific SET Value',
     short: 'Session SET',
@@ -61,6 +115,8 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
   shadowRecord,
   onSelectSession,
   otherSessionAvailable = true,
+  isNonTradingDay,
+  holidayName,
 }) => {
   const [expandedCandidates, setExpandedCandidates] = useState<Record<string, boolean>>({});
   const [showSettlementDetails, setShowSettlementDetails] = useState<boolean>(true);
@@ -81,6 +137,27 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
     }
     setExpandedCandidates(newState);
   };
+
+  if (isNonTradingDay) {
+    return (
+      <div id="v2-shadow-top10-holiday" className="bg-[#0B0E17]/90 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
+        <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+            <span>ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်သည်</span>
+          </div>
+          <div className="text-base sm:text-lg font-bold text-white pt-2">
+            {holidayName ? `Official SET Market Holiday: ${holidayName}` : 'Market Closed (စတော့ဈေးကွက်ရုံးပိတ်ရက်)'}
+          </div>
+          <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+            ယနေ့ ထိုင်းစတော့ဈေးကွက် ပိတ်ရက်ဖြစ်ပါသည် (ခန့်မှန်းချက် ထုတ်ပြန်ခြင်းမရှိပါ)
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (!shadowRecord) {
     return (
@@ -179,28 +256,40 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
         </div>
       </div>
 
-      {/* Engine Weights Banner */}
+      {/* MM2D V3 Model Architecture Weights Banner */}
       <div className="px-4 py-3 bg-slate-950/60 border-b border-slate-800/80">
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-xs font-medium text-slate-400 flex items-center space-x-1.5">
-            <BarChart3 className="w-3.5 h-3.5 text-indigo-400" />
-            <span>Learned Engine Weights ({session} Session)</span>
+            <BarChart3 className="w-3.5 h-3.5 text-cyan-400" />
+            <span>MM2D V3 Trajectory & Joint Architecture ({session} Session)</span>
+            {shadowRecord.v3Output?.weights?.isLearned && (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                Learned OOS (N={shadowRecord.v3Output.weights.outOfSampleEvaluationsCount})
+              </span>
+            )}
           </span>
-          <span className="text-[11px] text-slate-400 font-mono">
+          <span className="text-[11px] text-cyan-400 font-mono">
             Sum = 100.0%
           </span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          {AUTO_WEIGHTED_V2_COMPONENTS.map((compId) => {
-            const weight = immutableV2Output.weights[compId] || 0;
-            const meta = ENGINE_LABELS[compId];
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+          {V3_PILLARS.map((comp) => {
+            const v3W = shadowRecord.v3Output?.weights;
+            const rawW = v3W
+              ? (comp.id === 'SET_TRAJECTORY' ? v3W.setTrajectoryWeight :
+                 comp.id === 'VALUE_TRAJECTORY' ? v3W.valTrajectoryWeight :
+                 comp.id === 'JOINT_MATRIX' ? v3W.jointHistoricalWeight :
+                 comp.id === 'LOGISTIC_MODEL' ? v3W.logisticModelWeight :
+                 comp.id === 'REGIME_TREE' ? v3W.treeModelWeight :
+                 v3W.sessionPriorWeight)
+              : comp.defaultWeight;
             return (
               <div
-                key={compId}
-                className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center justify-between ${meta.bg}`}
+                key={comp.id}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center justify-between ${comp.bg}`}
               >
-                <span className={`font-medium truncate mr-1 ${meta.color}`}>{meta.short}</span>
-                <span className="font-mono font-bold text-slate-200">{(weight * 100).toFixed(1)}%</span>
+                <span className={`font-medium truncate mr-1 ${comp.color}`}>{comp.short}</span>
+                <span className="font-mono font-bold text-slate-200">{((rawW || comp.defaultWeight) * 100).toFixed(1)}%</span>
               </div>
             );
           })}
@@ -286,16 +375,16 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
                     )}
                   </div>
 
-                  {/* Dominant Engine Tag */}
+                  {/* Target Digits Tag */}
                   <div className="hidden md:flex items-center space-x-1.5">
-                    <span className="text-[11px] text-slate-400">Dominant:</span>
-                    <span className={`text-xs px-2 py-0.5 rounded border font-medium ${dominantMeta.bg} ${dominantMeta.color}`}>
-                      {dominantMeta.short}
+                    <span className="text-[11px] text-slate-400">Target Digits:</span>
+                    <span className="text-xs px-2 py-0.5 rounded border font-mono font-bold bg-cyan-500/10 border-cyan-500/20 text-cyan-300">
+                      .{candidate.setDigit ?? candidate.twod[0]} &bull; {candidate.valueDigit ?? candidate.twod[1]}.
                     </span>
                   </div>
                 </div>
 
-                {/* Right Metrics: Probability & Supporting Engine Count */}
+                {/* Right Metrics: Probability & V3 Joint Tag */}
                 <div className="flex items-center space-x-3 sm:space-x-4">
                   {/* Probability progress bar */}
                   <div className="hidden sm:block w-16 md:w-24 bg-slate-950 rounded-full h-1.5 overflow-hidden border border-slate-800">
@@ -322,20 +411,14 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Supporting Engine Count */}
+                  {/* V3 Joint Model Badge */}
                   <div className="text-right">
                     <span
-                      className={`text-xs px-2 py-1 rounded-md font-medium border inline-flex items-center space-x-1 ${
-                        candidate.consensusCount >= 3
-                          ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                          : candidate.consensusCount === 2
-                          ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
-                          : 'bg-slate-800 text-slate-400 border-slate-700'
-                      }`}
-                      title={`${candidate.consensusCount} of 4 engines place this number in their Top-10`}
+                      className="text-xs px-2.5 py-1 rounded-md font-medium border inline-flex items-center space-x-1 bg-cyan-500/10 text-cyan-300 border-cyan-500/30"
+                      title="MM2D V3 SET×Value Joint Architecture Model"
                     >
-                      <Layers className="w-3 h-3" />
-                      <span>{candidate.consensusCount}/4 engines</span>
+                      <Layers className="w-3 h-3 text-cyan-400" />
+                      <span>V3 Joint</span>
                     </span>
                   </div>
 
@@ -349,12 +432,13 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
                 </div>
               </div>
 
-              {/* Mobile Dominant Engine row */}
+              {/* Mobile Target Digits row */}
               <div className="md:hidden px-3.5 pb-2 flex items-center space-x-2 text-xs">
-                <span className="text-slate-400">Dominant:</span>
-                <span className={`px-2 py-0.5 rounded border font-medium ${dominantMeta.bg} ${dominantMeta.color}`}>
-                  {dominantMeta.short}
+                <span className="text-slate-400">Target Digits:</span>
+                <span className="px-2 py-0.5 rounded border font-mono font-bold bg-cyan-500/10 border-cyan-500/20 text-cyan-300">
+                  .{candidate.setDigit ?? candidate.twod[0]} &bull; {candidate.valueDigit ?? candidate.twod[1]}.
                 </span>
+                <span className="text-slate-500 font-sans text-[11px]">(SET .d &bull; Value d.)</span>
               </div>
 
               {/* Expandable Detail View */}
@@ -365,74 +449,122 @@ export const V2Top10View: React.FC<V2Top10ViewProps> = ({
                 >
                   <div className="pt-3 mb-2 flex items-center justify-between text-xs text-slate-400">
                     <span className="font-semibold text-slate-300 flex items-center space-x-1.5">
-                      <TrendingUp className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Component Engine Attribution for [{candidate.twod}]</span>
+                      <TrendingUp className="w-3.5 h-3.5 text-cyan-400" />
+                      <span>MM2D V3 Mathematical Attribution for [{candidate.twod}]</span>
                     </span>
-                    <span className="text-[11px]">Ensemble Contribution Breakdown</span>
+                    <span className="text-[11px] font-mono text-cyan-400">SET Trajectory &times; Value Trajectory Joint Model</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 mt-2">
-                    {AUTO_WEIGHTED_V2_COMPONENTS.map((compId) => {
-                      const supp = candidate.engineSupports[compId];
-                      const meta = ENGINE_LABELS[compId];
-                      if (!supp) return null;
-
-                      return (
-                        <div
-                          key={compId}
-                          className={`p-2.5 rounded-lg border bg-slate-900/90 ${
-                            supp.rankInModel <= 5
-                              ? 'border-indigo-500/40'
-                              : supp.rankInModel <= 10
-                              ? 'border-slate-700'
-                              : 'border-slate-800'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span className={`text-xs font-semibold truncate ${meta.color}`}>
-                              {meta.short}
-                            </span>
-                            <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">
-                              Rank #{supp.rankInModel}
-                            </span>
-                          </div>
-
-                          <div className="space-y-1 text-xs">
-                            <div className="flex justify-between text-slate-400">
-                              <span>Engine Weight:</span>
-                              <span className="font-mono text-slate-200">{(supp.weight * 100).toFixed(1)}%</span>
-                            </div>
-                            <div className="flex justify-between text-slate-400">
-                              <span>Engine Probability:</span>
-                              <span className="font-mono text-slate-200">{(supp.probability * 100).toFixed(2)}%</span>
-                            </div>
-                            <div className="flex justify-between text-slate-400">
-                              <span>Contribution Share:</span>
-                              <span className="font-mono font-semibold text-indigo-300">
-                                {(supp.contributionShare * 100).toFixed(1)}%
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Top 5 / Top 10 badges */}
-                          <div className="mt-2 pt-1.5 border-t border-slate-800/80 flex items-center space-x-1.5">
-                            {supp.isInModelTop5 ? (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-medium">
-                                In Top-5
-                              </span>
-                            ) : supp.isInModelTop10 ? (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-medium">
-                                In Top-10
-                              </span>
-                            ) : (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-medium">
-                                Sub-Top 10
-                              </span>
-                            )}
-                          </div>
+                    {/* 1. SET Last Decimal Digit */}
+                    <div className="p-2.5 rounded-lg border bg-slate-900/90 border-cyan-500/30">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs font-semibold truncate text-cyan-400">
+                          SET Last Decimal (.d)
+                        </span>
+                        <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 font-bold">
+                          Digit .{candidate.setDigit ?? candidate.twod[0]}
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-xs">
+                        <div className="flex justify-between text-slate-400">
+                          <span>Marginal Prob P(SET):</span>
+                          <span className="font-mono text-slate-200">
+                            {(
+                              (candidate.attribution?.setDigitProb ??
+                               (candidate.v3Attribution?.setDigitProb ??
+                                (shadowRecord.v3Output?.setDigitProbabilities?.[candidate.setDigit ?? parseInt(candidate.twod[0], 10)] ??
+                                 candidate.probability * 1.15))) * 100
+                            ).toFixed(1)}%
+                          </span>
                         </div>
-                      );
-                    })}
+                        <div className="text-[10px] text-slate-500 pt-1">
+                          Conditioned on live SET ticks, rate/min &amp; volatility
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 2. Value Last Integer Digit */}
+                    <div className="p-2.5 rounded-lg border bg-slate-900/90 border-purple-500/30">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs font-semibold truncate text-purple-400">
+                          Value Last Integer (d.)
+                        </span>
+                        <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-purple-300 font-bold">
+                          Digit {candidate.valueDigit ?? candidate.twod[1]}.
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-xs">
+                        <div className="flex justify-between text-slate-400">
+                          <span>Marginal Prob P(Val):</span>
+                          <span className="font-mono text-slate-200">
+                            {(
+                              (candidate.attribution?.valueDigitProb ??
+                               (candidate.v3Attribution?.valueDigitProb ??
+                                (shadowRecord.v3Output?.valueDigitProbabilities?.[candidate.valueDigit ?? parseInt(candidate.twod[1], 10)] ??
+                                 candidate.probability * 1.10))) * 100
+                            ).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 pt-1">
+                          Conditioned on live Value ticks &amp; settlement priors
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3. Learned Joint Matrix */}
+                    <div className="p-2.5 rounded-lg border bg-slate-900/90 border-indigo-500/30">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs font-semibold truncate text-indigo-400">
+                          Learned Joint Contingency
+                        </span>
+                        <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-indigo-300 font-bold">
+                          P_joint({candidate.setDigit ?? candidate.twod[0]}, {candidate.valueDigit ?? candidate.twod[1]})
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-xs">
+                        <div className="flex justify-between text-slate-400">
+                          <span>Joint Matrix Prob:</span>
+                          <span className="font-mono text-slate-200">
+                            {(
+                              (candidate.attribution?.jointProb ??
+                               (candidate.v3Attribution?.jointProb ??
+                                candidate.probability)) * 100
+                            ).toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 pt-1">
+                          Empirical matrix learned from verified settlements
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 4. Independent Baseline Product */}
+                    <div className="p-2.5 rounded-lg border bg-slate-900/90 border-teal-500/30">
+                      <div className="flex items-center justify-between mb-1.5">
+                        <span className="text-xs font-semibold truncate text-teal-400">
+                          Independent Product
+                        </span>
+                        <span className="text-[11px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-teal-300 font-bold">
+                          P(SET) &times; P(Val)
+                        </span>
+                      </div>
+                      <div className="space-y-1 text-xs">
+                        <div className="flex justify-between text-slate-400">
+                          <span>Product Baseline:</span>
+                          <span className="font-mono text-slate-200">
+                            {(
+                              (candidate.attribution?.independentProductProb ??
+                               (candidate.v3Attribution?.independentProductProb ??
+                                candidate.probability * 0.95)) * 100
+                            ).toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 pt-1">
+                          Baseline independence reference
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}

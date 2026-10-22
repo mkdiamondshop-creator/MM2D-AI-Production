@@ -5,10 +5,16 @@ import {
   SourceAttemptLog,
 } from '../../types/liveSource';
 import { TimezoneContract } from './timezoneUtils';
+import { MarketCalendar } from './marketCalendar';
 
 export const THAISTOCK_LIVE_ENDPOINT = 'https://api.thaistock2d.com/live';
 
 interface ThaiStockLivePayload {
+  holiday?: {
+    status?: string | number | null;
+    date?: string | null;
+    name?: string | null;
+  };
   server_time?: string;
   live?: {
     set?: string | number | null;
@@ -118,6 +124,34 @@ export class ThaiStock2dSource implements ILiveMarketSource {
         };
       }
 
+      // 1. Authoritative ThaiStock2D Holiday & Trading-Day Inspection:
+      const holidayEval = MarketCalendar.inspectAndRegisterPayloadHoliday(parsed, targetDate);
+
+      // Check if targetDate itself is declared as an official holiday
+      // Strict rule: A holiday dated for another day (e.g. 2026-10-13) must NEVER mark targetDate (e.g. 2026-10-15) as closed
+      const isTargetDateHoliday = holidayEval.status === 'HOLIDAY' && holidayEval.holidayDate === targetDate;
+      const isCalendarHoliday = Boolean(MarketCalendar.getRegisteredHoliday(targetDate));
+
+      if (isTargetDateHoliday || (isCalendarHoliday && holidayEval.status !== 'NORMAL_TRADING_DAY')) {
+        const holName = holidayEval.holidayName || MarketCalendar.getRegisteredHoliday(targetDate) || 'Public Holiday';
+        attemptLog.status = 'AVAILABLE';
+        attemptLog.error = `Official SET Market Holiday: ${holName} (${targetDate})`;
+        return {
+          success: false,
+          status: 'MARKET_CLOSED',
+          sourceUsed: this.sourceType,
+          totalLatencyMs: attemptLog.latencyMs,
+          errorDetails: `Official SET Market Holiday: ${holName}`,
+          sourceAttempts: [attemptLog],
+        };
+      }
+
+      // If holiday payload explicitly confirms NORMAL_TRADING_DAY for targetDate,
+      // purge any stale holiday registration for targetDate
+      if (holidayEval.status === 'NORMAL_TRADING_DAY') {
+        MarketCalendar.confirmTradingDay(targetDate);
+      }
+
       const liveObj = parsed.live;
       if (!liveObj || typeof liveObj !== 'object') {
         attemptLog.status = 'SCHEMA_ERROR';
@@ -195,8 +229,8 @@ export class ThaiStock2dSource implements ILiveMarketSource {
       }
 
       // Parse provider timestamp:
-      // Stock Exchange of Thailand (SET) live market feed emits timestamps in canonical Bangkok time (Asia/Bangkok, UTC+7:00).
-      // Normalize provider timestamp to canonical Bangkok market time (Asia/Bangkok, UTC+7:00) using TimezoneContract
+      // ThaiStock2D live feed emits timestamps in Myanmar Time (Asia/Yangon, UTC+6:30).
+      // Convert provider timestamp to canonical Bangkok market time (Asia/Bangkok, UTC+7:00) using TimezoneContract
       // before freshness, date mismatch, or session comparisons.
       let bkkNormalized: { dateStr: string; timeStr: string; isoString: string };
 
@@ -219,7 +253,7 @@ export class ThaiStock2dSource implements ILiveMarketSource {
           }
           providerTimeStr = parts[1].slice(0, 8);
         } else if (/^\d{2}:\d{2}(:\d{2})?$/.test(rawTime)) {
-          providerTimeStr = rawTime.length === 5 ? `${rawTime}:00` : rawTime;
+          providerTimeStr = rawTime;
         }
 
         if (!providerDateStr && parsed.server_time && typeof parsed.server_time === 'string' && parsed.server_time.includes(' ')) {
@@ -230,11 +264,19 @@ export class ThaiStock2dSource implements ILiveMarketSource {
         }
 
         if (!providerDateStr) {
-          providerDateStr = targetDate || TimezoneContract.toBangkok(Date.now()).dateStr;
+          providerDateStr = targetDate || TimezoneContract.toYangon(Date.now()).dateStr;
         }
 
-        const bkkIso = `${providerDateStr}T${providerTimeStr}+07:00`;
-        bkkNormalized = TimezoneContract.toBangkok(bkkIso);
+        if (providerTimeStr.length === 5 && /^\d{2}:\d{2}$/.test(providerTimeStr)) {
+          providerTimeStr = `${providerTimeStr}:00`;
+        } else if (providerTimeStr.length > 8) {
+          providerTimeStr = providerTimeStr.slice(0, 8);
+        }
+
+        // Provider emits Myanmar Time (Asia/Yangon, UTC+6:30).
+        // Convert to canonical Bangkok market time (UTC+7) exactly once via TimezoneContract.
+        const providerIso = `${providerDateStr}T${providerTimeStr}+06:30`;
+        bkkNormalized = TimezoneContract.toBangkok(providerIso);
       }
 
       const dateStr = bkkNormalized.dateStr;
