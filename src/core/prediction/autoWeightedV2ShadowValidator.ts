@@ -118,17 +118,20 @@ export class AutoWeightedV2ShadowValidator {
       return this.frozenSnapshots.get(key)!;
     }
 
+    const openBoundaryTime = session === 'AM' ? '10:00:00' : '14:00:00';
     // Extract live observations strictly pre-lock
     let feedArray: Array<{ time: string; set: number; value: number; timestamp?: string }> = [];
     if (liveInput instanceof LiveObservationBuffer) {
-      feedArray = liveInput.getEngineFeed(session, targetDate);
+      feedArray = liveInput.getGenuineEngineFeed(session, targetDate);
     } else if (Array.isArray(liveInput)) {
-      feedArray = liveInput.map((item) => ({
-        time: item.time,
-        set: typeof item.set === 'number' ? item.set : parseFloat(String(item.set)),
-        value: typeof item.value === 'number' ? item.value : parseFloat(String(item.value)),
-        timestamp: (item as any).timestamp,
-      }));
+      feedArray = liveInput
+        .filter((item) => !LiveObservationBuffer.isCheckpointSource((item as { source?: string })?.source))
+        .map((item) => ({
+          time: item.time,
+          set: typeof item.set === 'number' ? item.set : parseFloat(String(item.set)),
+          value: typeof item.value === 'number' ? item.value : parseFloat(String(item.value)),
+          timestamp: (item as any).timestamp,
+        }));
     } else {
       const dayRecords = allRecords.filter((r) => r.date === targetDate);
       const preLockRec = dayRecords.find((r) => r.time === publishBoundaryTime);
@@ -137,10 +140,8 @@ export class AutoWeightedV2ShadowValidator {
       }
     }
 
-    // Filter strictly pre-lock observations (<= lock boundary)
-    if (isLocked) {
-      feedArray = feedArray.filter((f) => f.time <= lockBoundaryTime);
-    }
+    // Filter strictly pre-lock observations ([openBoundaryTime, lockBoundaryTime))
+    feedArray = feedArray.filter((f) => f.time >= openBoundaryTime && f.time < lockBoundaryTime);
 
     // Generate V2 Prediction using strictly point-in-time rules
     const v2Output = AutoWeightedV2Engine.predict(allRecords, targetDate, session, feedArray);

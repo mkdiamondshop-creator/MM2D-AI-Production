@@ -122,7 +122,7 @@ describe('Step 66: SET Last Digit Observation — Previous Sessions Verification
     assert.ok(datesAfterTue.includes('2026-10-06'), 'Tuesday (2026-10-06) must be present');
   });
 
-  it('5. Summary counts AM HIT: x/5, PM HIT: x/5, TOTAL HIT: x/10 properly', () => {
+  it('5. Summary counts AM HIT: x/amTotal, PM HIT: y/pmTotal, TOTAL HIT: z/overallTotal properly', () => {
     const tracker = new SetLastDigitObservationTracker('TEST_STEP66_METRICS', false);
 
     tracker.recordSession('2026-10-05', 'AM', ['2'], '1450.72'); // AM HIT ('2')
@@ -132,15 +132,15 @@ describe('Step 66: SET Last Digit Observation — Previous Sessions Verification
     const summary = tracker.getSummary();
     assert.equal(summary.am.hitCount, 2);
     assert.equal(summary.am.total, 2);
-    assert.equal(summary.am.ratioText, 'AM HIT: 2/5');
+    assert.equal(summary.am.ratioText, 'AM HIT: 2/2');
 
     assert.equal(summary.pm.hitCount, 0);
     assert.equal(summary.pm.total, 1);
-    assert.equal(summary.pm.ratioText, 'PM HIT: 0/5');
+    assert.equal(summary.pm.ratioText, 'PM HIT: 0/1');
 
     assert.equal(summary.overall.hitCount, 2);
     assert.equal(summary.overall.total, 3);
-    assert.equal(summary.overall.ratioText, 'TOTAL HIT: 2/10');
+    assert.equal(summary.overall.ratioText, 'TOTAL HIT: 2/3');
   });
 
   it('6. Does NOT synthesize fake/backfilled prediction numbers if candidates array is empty', () => {

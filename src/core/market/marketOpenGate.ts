@@ -108,19 +108,22 @@ export class MarketOpenGate {
   }
 
   /**
-   * Checks if a specific time string is within the permitted live observation window
-   * e.g. AM: [10:00:00, 11:30:00], PM: [14:00:00, 15:30:00]
+   * Checks if a specific time string is within the permitted pre-lock live observation window
+   * e.g. AM: [10:00:00, 12:00:00), PM: [14:00:00, 16:00:00)
    */
   public static isWithinObservationWindow(session: MarketSession, timeStr: string): boolean {
-    let cleanTime = timeStr;
+    let cleanTime = (timeStr || '').trim();
     if (cleanTime.includes('T')) {
       cleanTime = cleanTime.split('T')[1].slice(0, 8);
     } else if (cleanTime.includes(' ')) {
       cleanTime = cleanTime.split(' ')[1].slice(0, 8);
     }
+    if (!/^\d{2}:\d{2}:\d{2}$/.test(cleanTime)) {
+      return false;
+    }
 
     const schedule = SESSION_SCHEDULES[session];
-    return cleanTime >= schedule.openTimeString && cleanTime <= schedule.lockTimeString;
+    return cleanTime >= schedule.openTimeString && cleanTime < schedule.lockTimeString;
   }
 
   /**

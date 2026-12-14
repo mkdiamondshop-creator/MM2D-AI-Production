@@ -1,6 +1,7 @@
 import { MarketSession, VerifiedMarketRecord } from '../../types/market';
 import { TimezoneContract } from '../market/timezoneUtils';
 import { MarketCalendar } from '../market/marketCalendar';
+import { LiveObservationBuffer } from '../market/liveObservationBuffer';
 
 export const SET_DAY_NAMES = [
   'Sunday',
@@ -379,12 +380,38 @@ export class SetLastDigitSignalV1 {
       return false; // Target session settlement or future dates strictly excluded!
     });
 
-    // 2. Strict Pre-Lock Live Observations Filter (Drop post-lock or malformed observations)
+    // 2. Strict Pre-Lock Live Observations Filter (Drop checkpoint, post-lock, out-of-session, or malformed observations)
     // Value is strictly NOT used for prediction input. Only valid SET numbers are accepted.
     const eligibleLive = liveObservations.filter((obs) => {
       if (typeof obs.set !== 'number' || !Number.isFinite(obs.set) || obs.set < 100) return false;
-      // Cut off at lock boundary time
-      if (obs.time && obs.time > lockTime) return false;
+      const obsMeta = obs as { source?: string; date?: string; session?: MarketSession; timestamp?: string };
+      if (obsMeta.source && (LiveObservationBuffer.isCheckpointSource(obsMeta.source) || !LiveObservationBuffer.isGenuineLiveSource(obsMeta.source))) {
+        return false;
+      }
+      if (obsMeta.date && obsMeta.date !== targetDate) {
+        return false;
+      }
+      if (obsMeta.session && obsMeta.session !== session) {
+        return false;
+      }
+      if (obs.time) {
+        let cleanObsTime = obs.time.trim();
+        if (cleanObsTime.includes('T')) cleanObsTime = cleanObsTime.split('T')[1].slice(0, 8);
+        if (cleanObsTime.includes(' ')) cleanObsTime = cleanObsTime.split(' ')[1].slice(0, 8);
+        if (!/^\d{2}:\d{2}:\d{2}$/.test(cleanObsTime)) return false;
+        if (cleanObsTime < openTime || cleanObsTime >= lockTime) return false;
+      }
+      if (obsMeta.timestamp !== undefined) {
+        if (typeof obsMeta.timestamp !== 'string' || !obsMeta.timestamp.trim() || Number.isNaN(Date.parse(obsMeta.timestamp))) {
+          return false;
+        }
+        if (obsMeta.timestamp.includes('T') || obsMeta.timestamp.includes('Z') || obsMeta.timestamp.includes('+')) {
+          const bkkObs = TimezoneContract.toBangkok(obsMeta.timestamp);
+          if (bkkObs.dateStr !== targetDate || bkkObs.timeStr < openTime || bkkObs.timeStr >= lockTime) {
+            return false;
+          }
+        }
+      }
       return true;
     });
 
@@ -394,12 +421,14 @@ export class SetLastDigitSignalV1 {
     const latestLive = eligibleLive.length > 0 ? eligibleLive[eligibleLive.length - 1] : null;
     const liveSet = latestLive ? latestLive.set : null;
 
-    // Check if this is historical settlement backfill in observation tracker
-    const hasCompletedHistoricalSettlement = isPastLock && historicalRecords.some(
-      (r) => r.isSettlement && r.date === targetDate && r.session === session
+    // Check if target session already has a completed historical settlement record
+    // (Preserved for historical verification while strictly excluding target settlement from inputs)
+    const hasCompletedHistoricalSettlement = historicalRecords.some(
+      (r) => r.date === targetDate && r.session === session && Boolean(r.isSettlement)
     );
 
     // 2b. Insufficient Live SET Check: When no eligible live SET observations exist
+    // during an active session (without completed historical settlement), wait for live SET ticks.
     if (eligibleLive.length === 0 && !hasCompletedHistoricalSettlement) {
       return {
         targetDate,

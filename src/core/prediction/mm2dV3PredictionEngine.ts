@@ -1001,7 +1001,15 @@ export class Mm2dV3PredictionEngine {
     const valPoints: TrajectoryPoint[] = sanitizedLive.map((t) => ({ time: t.time, value: t.value, timestamp: t.timestamp }));
 
     // Find most recent prior official settlement record to measure distance
-    const priorSettlements = safeRecords.filter((r) => r.isSettlement && r.setNumeric && r.valueNumeric);
+    const priorSettlements = safeRecords
+      .filter((r) => r.isSettlement && r.setNumeric && r.valueNumeric)
+      .sort((a, b) => {
+        const dateCmp = a.date.localeCompare(b.date);
+        if (dateCmp !== 0) return dateCmp;
+        const timeCmp = (a.time || '').localeCompare(b.time || '');
+        if (timeCmp !== 0) return timeCmp;
+        return a.session.localeCompare(b.session);
+      });
     const lastPriorSettlement = priorSettlements.length > 0 ? priorSettlements[priorSettlements.length - 1] : null;
 
     const setTrajectory = TrajectoryFeatureExtractor.extract(

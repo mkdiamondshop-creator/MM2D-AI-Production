@@ -190,9 +190,7 @@ export class ServerSideV2Coordinator {
         (nowBkk.dateStr === targetDate && currentTime >= cutoffTime) ||
         Boolean(options?.forceLock);
 
-      const validObservations = isPastCutoff
-        ? observations.filter((o) => o.time <= cutoffTime)
-        : observations;
+      const validObservations = observations.filter((o) => o.time >= openTime && o.time < cutoffTime);
 
       if (validObservations.length === 0) {
         return {

@@ -86,6 +86,18 @@ export interface D1LiveObservationRecord {
   timestamp: string;
 }
 
+export interface D1IntradayArchiveRecord {
+  id: string;
+  date: string;
+  time: string;
+  session: MarketSession;
+  set: number;
+  value: number;
+  timestamp: string;
+  sourceProvenance: string;
+  createdAt: string;
+}
+
 export interface D1V2PredictionRecord {
   id: string;
   date: string;
@@ -161,6 +173,21 @@ export interface D1SetLastDigitInput {
   liveObservationsCount?: number;
   settlementLastDigit?: string | null;
   settlementStatus?: 'HIT' | 'MISS' | null;
+}
+
+export interface D1SetLastDigitSettlementInput {
+  date: string;
+  session: MarketSession;
+  settlementLastDigit: string;
+  settlementStatus: 'HIT' | 'MISS';
+}
+
+export interface D1SetLastDigitWriteResult {
+  inserted: boolean;
+  updated: boolean;
+  frozen?: boolean;
+  rejected?: boolean;
+  reason?: string;
 }
 
 export interface D1StorageStats {
@@ -270,7 +297,21 @@ export class D1StorageAdapter {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       )`,
-      `CREATE INDEX IF NOT EXISTS idx_set_last_digit_date_session ON set_last_digit_signals(date, session)`
+      `CREATE INDEX IF NOT EXISTS idx_set_last_digit_date_session ON set_last_digit_signals(date, session)`,
+      `CREATE TABLE IF NOT EXISTS intraday_trajectory_archive (
+        id TEXT PRIMARY KEY,
+        date TEXT NOT NULL,
+        time TEXT NOT NULL,
+        session TEXT NOT NULL CHECK(session IN ('AM', 'PM')),
+        set_numeric REAL NOT NULL,
+        value_numeric REAL NOT NULL,
+        timestamp TEXT NOT NULL,
+        source_provenance TEXT NOT NULL DEFAULT 'WORKER_LIVE_COLLECTOR',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(date, session, time)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_archive_date_session ON intraday_trajectory_archive(date, session)`,
+      `CREATE INDEX IF NOT EXISTS idx_archive_date_session_time ON intraday_trajectory_archive(date, session, time)`
     ];
 
     for (const sql of stmts) {
@@ -662,10 +703,15 @@ export class D1StorageAdapter {
 
   /**
    * Stores a server-collected authentic live observation in D1.
+   * Atomically dual-writes to:
+   *   1. live_observations (temporary 24h buffer for active session tracking)
+   *   2. intraday_trajectory_archive (permanent multi-tick archive for historical OOS walk-forward evaluation)
+   *
    * Invariants:
-   * 1. Stores ONLY date, time, session, SET, Value, timestamp.
-   * 2. Zero Live 2D.
-   * 3. Prevents duplicate observations.
+   * 1. Stores ONLY authentic SET and Value observations; Zero Live 2D.
+   * 2. Atomic D1 batch execution: both tables succeed together.
+   * 3. Idempotent and duplicate-safe: uses INSERT OR IGNORE to prevent overwriting existing historical observations.
+   * 4. Immutable historical archive: conflicting or subsequent ticks cannot mutate historical records.
    */
   public async storeLiveObservation(obs: {
     date: string;
@@ -674,6 +720,7 @@ export class D1StorageAdapter {
     set: number;
     value: number;
     timestamp: string;
+    sourceProvenance?: string;
   }): Promise<{ inserted: boolean; duplicate: boolean }> {
     try {
       return await this._doStoreLiveObservation(obs);
@@ -693,6 +740,7 @@ export class D1StorageAdapter {
     set: number;
     value: number;
     timestamp: string;
+    sourceProvenance?: string;
   }): Promise<{ inserted: boolean; duplicate: boolean }> {
     // Strict numeric enforcement: Reject literal field names ("set", "value"), NaN, or placeholders
     const rawSetStr = String(obs.set ?? '').trim();
@@ -729,37 +777,47 @@ export class D1StorageAdapter {
       throw new Error(`Cannot store invalid non-numeric live observation: set=${obs.set}, value=${obs.value}`);
     }
 
-    const id = `live_${obs.date}_${obs.session}_${obs.time}`;
+    const liveId = `live_${obs.date}_${obs.session}_${obs.time}`;
+    const archiveId = `arch_${obs.date}_${obs.session}_${obs.time}`;
+    const provenance = obs.sourceProvenance || 'WORKER_LIVE_COLLECTOR';
 
-    const existing = await this.db.prepare(
-      'SELECT id, set_numeric, value_numeric FROM live_observations WHERE id = ?'
-    ).bind(id).first<{ id: string; set_numeric: number; value_numeric: number }>();
-
-    if (existing) {
-      if (Number(existing.set_numeric) === numericSet && Number(existing.value_numeric) === numericValue) {
-        return { inserted: false, duplicate: true };
-      }
-      await this.db.prepare(
-        'UPDATE live_observations SET set_numeric = ?, value_numeric = ?, timestamp = ? WHERE id = ?'
-      ).bind(numericSet, numericValue, obs.timestamp, id).run();
-      return { inserted: true, duplicate: false };
-    }
-
-    await this.db.prepare(`
-      INSERT INTO live_observations (
+    // Prepare batch statements for atomic dual-write
+    // INSERT OR IGNORE safely handles duplicate or conflicting arrivals without overwriting immutable historical data
+    const stmtLive = this.db.prepare(`
+      INSERT OR IGNORE INTO live_observations (
         id, date, time, session, set_numeric, value_numeric, timestamp
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `).bind(
-      id,
+      liveId,
       obs.date,
       obs.time,
       obs.session,
       numericSet,
       numericValue,
       obs.timestamp
-    ).run();
+    );
 
-    return { inserted: true, duplicate: false };
+    const stmtArchive = this.db.prepare(`
+      INSERT OR IGNORE INTO intraday_trajectory_archive (
+        id, date, time, session, set_numeric, value_numeric, timestamp, source_provenance
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      archiveId,
+      obs.date,
+      obs.time,
+      obs.session,
+      numericSet,
+      numericValue,
+      obs.timestamp,
+      provenance
+    );
+
+    const batchResults = await this.db.batch([stmtLive, stmtArchive]);
+    const liveChanges = Number((batchResults[0] as any)?.meta?.changes ?? (batchResults[0] as any)?.changes ?? 0);
+    const archiveChanges = Number((batchResults[1] as any)?.meta?.changes ?? (batchResults[1] as any)?.changes ?? 0);
+
+    const inserted = liveChanges > 0 || archiveChanges > 0;
+    return { inserted, duplicate: !inserted };
   }
 
   /**
@@ -900,6 +958,189 @@ export class D1StorageAdapter {
         set: setNum,
         value: valNum,
         timestamp: String(row.timestamp),
+      });
+    }
+
+    return validRecords;
+  }
+
+  /**
+   * Safe, idempotent backfill from the remaining active live_observations buffer only.
+   * Copies existing unarchived live observations into intraday_trajectory_archive.
+   * Invariants:
+   * 1. Copies ONLY from genuine live_observations already collected.
+   * 2. Zero synthetic or fabricated records.
+   * 3. Idempotent: INSERT OR IGNORE avoids duplicates without overwriting.
+   * 4. Tags source_provenance as 'LIVE_BUFFER_BACKFILL'.
+   */
+  public async backfillArchiveFromLiveBuffer(): Promise<{
+    attempted: number;
+    transferred: number;
+    duplicatesSkipped: number;
+  }> {
+    try {
+      return await this._doBackfillArchiveFromLiveBuffer();
+    } catch (err: unknown) {
+      if (err && String((err as Error).message || err).includes('no such table')) {
+        await this.ensureSchema();
+        return await this._doBackfillArchiveFromLiveBuffer();
+      }
+      throw err;
+    }
+  }
+
+  private async _doBackfillArchiveFromLiveBuffer(): Promise<{
+    attempted: number;
+    transferred: number;
+    duplicatesSkipped: number;
+  }> {
+    // Count eligible valid records currently in live_observations buffer
+    const countRes = await this.db.prepare(`
+      SELECT COUNT(*) as cnt FROM live_observations
+      WHERE set_numeric >= 100 AND set_numeric <= 5000 AND value_numeric >= 100
+    `).first<{ cnt: number | string }>();
+
+    const attempted = Number(countRes?.cnt ?? 0);
+    if (attempted === 0) {
+      return { attempted: 0, transferred: 0, duplicatesSkipped: 0 };
+    }
+
+    const insertRes = await this.db.prepare(`
+      INSERT OR IGNORE INTO intraday_trajectory_archive (
+        id, date, time, session, set_numeric, value_numeric, timestamp, source_provenance
+      )
+      SELECT
+        'arch_' || date || '_' || session || '_' || time,
+        date,
+        time,
+        session,
+        set_numeric,
+        value_numeric,
+        timestamp,
+        'LIVE_BUFFER_BACKFILL'
+      FROM live_observations
+      WHERE set_numeric >= 100 AND set_numeric <= 5000 AND value_numeric >= 100
+    `).run();
+
+    const transferred = Number((insertRes as any)?.meta?.changes ?? (insertRes as any)?.changes ?? 0);
+    const duplicatesSkipped = Math.max(0, attempted - transferred);
+
+    return {
+      attempted,
+      transferred,
+      duplicatesSkipped,
+    };
+  }
+
+  /**
+   * Queries permanently archived intraday trajectories from D1.
+   * Invariants:
+   * 1. Strictly isolated by session (AM or PM) when requested.
+   * 2. Supports maxTime filtering to strictly enforce lock cutoff without future-data leakage.
+   * 3. Sorted chronologically (date ASC, time ASC).
+   * 4. Excludes any invalid non-numeric/placeholder rows.
+   */
+  public async queryArchivedIntradayTrajectory(options?: {
+    date?: string;
+    session?: MarketSession;
+    maxTime?: string;
+    limit?: number;
+  }): Promise<D1IntradayArchiveRecord[]> {
+    try {
+      return await this._doQueryArchivedIntradayTrajectory(options);
+    } catch (err: unknown) {
+      if (err && String((err as Error).message || err).includes('no such table')) {
+        await this.ensureSchema();
+        return await this._doQueryArchivedIntradayTrajectory(options);
+      }
+      throw err;
+    }
+  }
+
+  private async _doQueryArchivedIntradayTrajectory(options?: {
+    date?: string;
+    session?: MarketSession;
+    maxTime?: string;
+    limit?: number;
+  }): Promise<D1IntradayArchiveRecord[]> {
+    let sql = 'SELECT * FROM intraday_trajectory_archive';
+    const params: unknown[] = [];
+    const conditions: string[] = [];
+
+    if (options?.date) {
+      conditions.push('date = ?');
+      params.push(options.date);
+    }
+    if (options?.session) {
+      conditions.push('session = ?');
+      params.push(options.session);
+    }
+    if (options?.maxTime) {
+      conditions.push('time <= ?');
+      params.push(options.maxTime);
+    }
+
+    if (conditions.length > 0) {
+      sql += ' WHERE ' + conditions.join(' AND ');
+    }
+
+    sql += ' ORDER BY date ASC, time ASC';
+
+    if (options?.limit && options.limit > 0) {
+      sql += ' LIMIT ?';
+      params.push(options.limit);
+    }
+
+    const { results } = await this.db.prepare(sql).bind(...params).all<Record<string, unknown>>();
+
+    if (!results || !Array.isArray(results)) return [];
+
+    const validRecords: D1IntradayArchiveRecord[] = [];
+    for (const row of results) {
+      const rawSetStr = String(row.set_numeric ?? '').trim();
+      const rawValStr = String(row.value_numeric ?? '').trim();
+      const lowerSet = rawSetStr.toLowerCase();
+      const lowerVal = rawValStr.toLowerCase();
+
+      if (
+        lowerSet === 'set' ||
+        lowerVal === 'value' ||
+        lowerSet === 'nan' ||
+        lowerVal === 'nan' ||
+        lowerSet === 'null' ||
+        lowerSet === 'undefined' ||
+        rawSetStr === '--' ||
+        rawValStr === '--' ||
+        rawSetStr === '0.00' ||
+        rawValStr === '0.00' ||
+        rawSetStr === '0'
+      ) {
+        continue;
+      }
+
+      const setNum = typeof row.set_numeric === 'number' ? row.set_numeric : parseFloat(rawSetStr.replace(/,/g, ''));
+      const valNum = typeof row.value_numeric === 'number' ? row.value_numeric : parseFloat(rawValStr.replace(/,/g, ''));
+
+      if (
+        !Number.isFinite(setNum) ||
+        setNum < 100 ||
+        setNum > 5000 ||
+        !Number.isFinite(valNum) ||
+        valNum < 100
+      ) {
+        continue;
+      }
+
+      validRecords.push({
+        id: String(row.id),
+        date: String(row.date),
+        time: String(row.time),
+        session: row.session as MarketSession,
+        set: setNum,
+        value: valNum,
+        timestamp: String(row.timestamp),
+        sourceProvenance: String(row.source_provenance || 'WORKER_LIVE_COLLECTOR'),
+        createdAt: String(row.created_at || ''),
       });
     }
 
@@ -1125,52 +1366,367 @@ export class D1StorageAdapter {
   }
 
   /**
-   * Stores or updates a frozen SET Last Digit signal in D1.
-   * Minimal persistence: stores only final frozen candidate digits (1-3) and lock metadata.
+   * Stores or updates a SET Last Digit signal in D1.
+   *
+   * Crucial Invariant:
+   * Once a row has is_frozen === 1, all frozen prediction fields
+   * (candidates_json, primary_digit, observed_set, live_observations_count,
+   * is_frozen, frozen_at, signal_version, date, session) are permanently immutable.
+   * Frozen rows cannot be unfrozen or overwritten; only a one-time settlement
+   * attachment via recordSetLastDigitSettlement() is permitted when unset.
    */
   public async storeSetLastDigitSignal(
     signal: D1SetLastDigitInput
-  ): Promise<{ inserted: boolean; updated: boolean }> {
+  ): Promise<D1SetLastDigitWriteResult> {
+    try {
+      return await this._doStoreSetLastDigitSignal(signal);
+    } catch (err: unknown) {
+      if (err && String((err as Error).message || err).includes('no such table')) {
+        await this.ensureSchema();
+        return await this._doStoreSetLastDigitSignal(signal);
+      }
+      throw err;
+    }
+  }
+
+  private async _doStoreSetLastDigitSignal(
+    signal: D1SetLastDigitInput
+  ): Promise<D1SetLastDigitWriteResult> {
+    if (
+      !signal.date ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(signal.date) ||
+      (signal.session !== 'AM' && signal.session !== 'PM') ||
+      !Array.isArray(signal.candidates)
+    ) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: false,
+        rejected: true,
+        reason: 'INVALID_SIGNAL_INPUT',
+      };
+    }
+
     const id = `set_digit_${signal.date}_${signal.session}`;
     const now = new Date().toISOString();
+    const candidatesJson = JSON.stringify(signal.candidates);
+    const observedSet = signal.observedSet !== undefined ? signal.observedSet : null;
+    const liveObservationsCount = signal.liveObservationsCount || 0;
+    const frozenFlag = signal.isFrozen ? 1 : 0;
+    const settlementDigit = signal.settlementLastDigit ? signal.settlementLastDigit.trim() : null;
+    const settlementStatus = signal.settlementStatus || null;
 
-    const sql = `
-      INSERT INTO set_last_digit_signals (
-        id, date, session, signal_version, status, is_frozen, frozen_at,
-        candidates_json, primary_digit, observed_set, live_observations_count,
-        settlement_last_digit, settlement_status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        status = excluded.status,
-        is_frozen = excluded.is_frozen,
-        candidates_json = excluded.candidates_json,
-        primary_digit = excluded.primary_digit,
-        observed_set = excluded.observed_set,
-        live_observations_count = excluded.live_observations_count,
-        settlement_last_digit = excluded.settlement_last_digit,
-        settlement_status = excluded.settlement_status,
-        updated_at = excluded.updated_at
-    `;
+    const existing = await this.db
+      .prepare('SELECT * FROM set_last_digit_signals WHERE id = ?')
+      .bind(id)
+      .first<Record<string, unknown>>();
 
-    await this.db.prepare(sql).bind(
-      id,
-      signal.date,
-      signal.session,
-      'SET_LAST_DIGIT_V1',
-      signal.status,
-      signal.isFrozen ? 1 : 0,
-      signal.frozenAt,
-      JSON.stringify(signal.candidates),
-      signal.primaryDigit,
-      signal.observedSet !== undefined ? signal.observedSet : null,
-      signal.liveObservationsCount || 0,
-      signal.settlementLastDigit || null,
-      signal.settlementStatus || null,
-      now,
-      now
-    ).run();
+    if (existing) {
+      const isAlreadyFrozen = Number(existing.is_frozen) === 1;
 
-    return { inserted: true, updated: false };
+      if (isAlreadyFrozen) {
+        if (!signal.isFrozen) {
+          return {
+            inserted: false,
+            updated: false,
+            frozen: true,
+            rejected: true,
+            reason: 'CANNOT_UNFREEZE_FROZEN_SIGNAL',
+          };
+        }
+
+        let existingCandidates: string[] = [];
+        try {
+          const parsed = JSON.parse(String(existing.candidates_json || '[]'));
+          if (Array.isArray(parsed)) {
+            existingCandidates = parsed.map((c) => String(c));
+          }
+        } catch {
+          existingCandidates = [];
+        }
+
+        const incomingCandidates = signal.candidates.map((c) => String(c));
+        const candidatesChanged =
+          existingCandidates.length !== incomingCandidates.length ||
+          existingCandidates.some((c, idx) => c !== incomingCandidates[idx]);
+
+        const existingObservedSet =
+          existing.observed_set !== null && existing.observed_set !== undefined
+            ? Number(existing.observed_set)
+            : null;
+        const observedSetChanged = (observedSet ?? null) !== existingObservedSet;
+        const primaryChanged = String(signal.primaryDigit || '') !== String(existing.primary_digit || '');
+        const liveCountChanged =
+          Number(liveObservationsCount) !== Number(existing.live_observations_count || 0);
+        const frozenAtChanged =
+          Boolean(signal.frozenAt) &&
+          Boolean(existing.frozen_at) &&
+          String(signal.frozenAt) !== String(existing.frozen_at);
+
+        if (
+          candidatesChanged ||
+          primaryChanged ||
+          observedSetChanged ||
+          liveCountChanged ||
+          frozenAtChanged
+        ) {
+          return {
+            inserted: false,
+            updated: false,
+            frozen: true,
+            rejected: true,
+            reason: 'FROZEN_SIGNAL_IMMUTABLE',
+          };
+        }
+
+        if (
+          settlementDigit &&
+          /^\d$/.test(settlementDigit) &&
+          (settlementStatus === 'HIT' || settlementStatus === 'MISS')
+        ) {
+          return await this._doRecordSetLastDigitSettlement({
+            date: signal.date,
+            session: signal.session,
+            settlementLastDigit: settlementDigit,
+            settlementStatus,
+          });
+        }
+
+        return {
+          inserted: false,
+          updated: false,
+          frozen: true,
+          rejected: true,
+          reason: 'FROZEN_SIGNAL_IMMUTABLE',
+        };
+      }
+
+      // Unfrozen row (is_frozen = 0): allow refinement or transition to frozen, guarded by WHERE is_frozen = 0
+      const updateRes = await this.db
+        .prepare(`
+          UPDATE set_last_digit_signals
+          SET status = ?,
+              is_frozen = ?,
+              frozen_at = ?,
+              candidates_json = ?,
+              primary_digit = ?,
+              observed_set = ?,
+              live_observations_count = ?,
+              settlement_last_digit = ?,
+              settlement_status = ?,
+              updated_at = ?
+          WHERE id = ? AND is_frozen = 0
+        `)
+        .bind(
+          signal.status,
+          frozenFlag,
+          signal.frozenAt,
+          candidatesJson,
+          signal.primaryDigit,
+          observedSet,
+          liveObservationsCount,
+          settlementDigit,
+          settlementStatus,
+          now,
+          id
+        )
+        .run();
+
+      if (typeof updateRes.meta?.changes === 'number' && updateRes.meta.changes === 0) {
+        return {
+          inserted: false,
+          updated: false,
+          frozen: true,
+          rejected: true,
+          reason: 'FROZEN_SIGNAL_IMMUTABLE',
+        };
+      }
+
+      return {
+        inserted: false,
+        updated: true,
+        frozen: Boolean(signal.isFrozen),
+        rejected: false,
+      };
+    }
+
+    // New insertion: ON CONFLICT DO NOTHING ensures concurrent inserts never overwrite an existing/frozen row
+    const insertRes = await this.db
+      .prepare(`
+        INSERT INTO set_last_digit_signals (
+          id, date, session, signal_version, status, is_frozen, frozen_at,
+          candidates_json, primary_digit, observed_set, live_observations_count,
+          settlement_last_digit, settlement_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+      `)
+      .bind(
+        id,
+        signal.date,
+        signal.session,
+        'SET_LAST_DIGIT_V1',
+        signal.status,
+        frozenFlag,
+        signal.frozenAt,
+        candidatesJson,
+        signal.primaryDigit,
+        observedSet,
+        liveObservationsCount,
+        settlementDigit,
+        settlementStatus,
+        now,
+        now
+      )
+      .run();
+
+    if (typeof insertRes.meta?.changes === 'number' && insertRes.meta.changes === 0) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: true,
+        rejected: true,
+        reason: 'CONCURRENT_INSERT_CONFLICT',
+      };
+    }
+
+    return {
+      inserted: true,
+      updated: false,
+      frozen: Boolean(signal.isFrozen),
+      rejected: false,
+    };
+  }
+
+  /**
+   * Dedicated settlement-only storage operation for frozen SET Last Digit signals.
+   * Permits a one-time transition to SETTLED without modifying any frozen prediction fields.
+   * Rejects duplicate, contradictory, unfrozen, or missing-signal settlement writes.
+   */
+  public async recordSetLastDigitSettlement(
+    input: D1SetLastDigitSettlementInput
+  ): Promise<D1SetLastDigitWriteResult> {
+    try {
+      return await this._doRecordSetLastDigitSettlement(input);
+    } catch (err: unknown) {
+      if (err && String((err as Error).message || err).includes('no such table')) {
+        await this.ensureSchema();
+        return await this._doRecordSetLastDigitSettlement(input);
+      }
+      throw err;
+    }
+  }
+
+  private async _doRecordSetLastDigitSettlement(
+    input: D1SetLastDigitSettlementInput
+  ): Promise<D1SetLastDigitWriteResult> {
+    const cleanDigit = typeof input.settlementLastDigit === 'string' ? input.settlementLastDigit.trim() : '';
+    if (
+      !input.date ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(input.date) ||
+      (input.session !== 'AM' && input.session !== 'PM') ||
+      !/^\d$/.test(cleanDigit) ||
+      (input.settlementStatus !== 'HIT' && input.settlementStatus !== 'MISS')
+    ) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: false,
+        rejected: true,
+        reason: 'INVALID_SETTLEMENT_INPUT',
+      };
+    }
+
+    const id = `set_digit_${input.date}_${input.session}`;
+    const existing = await this.db
+      .prepare('SELECT * FROM set_last_digit_signals WHERE id = ?')
+      .bind(id)
+      .first<Record<string, unknown>>();
+
+    if (!existing) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: false,
+        rejected: true,
+        reason: 'SIGNAL_NOT_FOUND',
+      };
+    }
+
+    if (Number(existing.is_frozen) !== 1) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: false,
+        rejected: true,
+        reason: 'SIGNAL_NOT_FROZEN',
+      };
+    }
+
+    const existingDigit =
+      existing.settlement_last_digit !== null && existing.settlement_last_digit !== undefined
+        ? String(existing.settlement_last_digit).trim()
+        : '';
+    const existingSettlementStatus =
+      existing.settlement_status !== null && existing.settlement_status !== undefined
+        ? String(existing.settlement_status).trim().toUpperCase()
+        : '';
+    const existingStatus =
+      existing.status !== null && existing.status !== undefined
+        ? String(existing.status).trim().toUpperCase()
+        : '';
+
+    const hasPriorSettlement =
+      existingDigit !== '' || existingSettlementStatus !== '' || existingStatus === 'SETTLED';
+
+    if (hasPriorSettlement) {
+      const isContradictory =
+        existingSettlementStatus !== input.settlementStatus ||
+        (existingDigit !== '' && existingDigit !== cleanDigit);
+
+      return {
+        inserted: false,
+        updated: false,
+        frozen: true,
+        rejected: true,
+        reason: isContradictory
+          ? 'CONTRADICTORY_SETTLEMENT_REJECTED'
+          : 'DUPLICATE_SETTLEMENT_REJECTED',
+      };
+    }
+
+    const now = new Date().toISOString();
+    const res = await this.db
+      .prepare(`
+        UPDATE set_last_digit_signals
+        SET status = 'SETTLED',
+            settlement_last_digit = ?,
+            settlement_status = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND is_frozen = 1
+          AND (settlement_status IS NULL OR settlement_status = '')
+          AND (settlement_last_digit IS NULL OR settlement_last_digit = '')
+          AND status != 'SETTLED'
+      `)
+      .bind(cleanDigit, input.settlementStatus, now, id)
+      .run();
+
+    if (typeof res.meta?.changes === 'number' && res.meta.changes === 0) {
+      return {
+        inserted: false,
+        updated: false,
+        frozen: true,
+        rejected: true,
+        reason: 'SETTLEMENT_UPDATE_GUARD_BLOCKED',
+      };
+    }
+
+    return {
+      inserted: false,
+      updated: true,
+      frozen: true,
+      rejected: false,
+    };
   }
 
   /**

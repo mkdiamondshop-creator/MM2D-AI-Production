@@ -185,25 +185,20 @@ export class AutoWeightedV2ShadowTracker {
       return existing;
     }
 
-    // 2. Retrieve or freeze the exact pre-lock snapshot.
-    // Settlement evaluation reads ONLY this frozen snapshot and NEVER recalculates prediction.
-    let frozenSnapshot: ShadowSessionRecord;
+    // 2. Retrieve ONLY an already frozen pre-lock snapshot.
+    // Settlement evaluation reads ONLY this frozen snapshot and NEVER recalculates or backfills a missing prediction.
+    let frozenSnapshot: ShadowSessionRecord | null = null;
     if (existing && existing.isFrozenAtLock) {
       frozenSnapshot = existing;
     } else {
       const validatorFrozen = AutoWeightedV2ShadowValidator.getFrozenSnapshot(targetDate, session);
-      if (validatorFrozen) {
+      if (validatorFrozen && validatorFrozen.isFrozenAtLock) {
         frozenSnapshot = validatorFrozen;
-      } else {
-        // Cold start / initial sync: freeze strictly at final cutoff using pre-lock data
-        frozenSnapshot = AutoWeightedV2ShadowValidator.getOrFreezeShadowPrediction(
-          allRecords,
-          targetDate,
-          session,
-          liveInput,
-          session === 'AM' ? `${targetDate}T12:00:00+07:00` : `${targetDate}T16:00:00+07:00`
-        );
       }
+    }
+
+    if (!frozenSnapshot) {
+      return null;
     }
 
     // 3. Evaluate settlement against official outcome reading ONLY the frozen snapshot

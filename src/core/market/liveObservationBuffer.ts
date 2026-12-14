@@ -39,8 +39,48 @@ export class LiveObservationBuffer {
   private readonly maxForwardClockSkewMs: number = 60 * 1000;
 
   /**
+   * Returns true if the source identifies a static pre-lock checkpoint (e.g. 11:00/15:00)
+   * rather than genuine live intraday market ticks.
+   */
+  public static isCheckpointSource(source?: string | null): boolean {
+    if (!source || typeof source !== 'string') return false;
+    const norm = source.trim().toUpperCase();
+    return (
+      norm === 'VERIFIED_RECORD_CHECKPOINT' ||
+      norm.includes('CHECKPOINT')
+    );
+  }
+
+  /**
+   * Returns true only if provenance/source represents an authentic intraday live observation
+   * (strictly excluding checkpoints, mocks, synthetic, or post-lock/recomputed sources).
+   */
+  public static isGenuineLiveSource(source?: string | null): boolean {
+    if (!source || typeof source !== 'string') return false;
+    const norm = source.trim().toUpperCase();
+    if (!norm) return false;
+    if (LiveObservationBuffer.isCheckpointSource(norm)) return false;
+    if (
+      norm.includes('MOCK') ||
+      norm.includes('SYNTHETIC') ||
+      norm.includes('HARDCODED') ||
+      norm.includes('RECONSTRUCT') ||
+      norm.includes('RECOMPUT') ||
+      norm.includes('POST_LOCK') ||
+      norm.includes('POST_SETTLEMENT') ||
+      norm.includes('BACKFILL') ||
+      norm.includes('FABRICAT') ||
+      norm.includes('UNKNOWN') ||
+      norm.includes('INVALID')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Validates an incoming observation candidate against strict market invariants.
-   * Ensures no live 2D is present, numbers are finite and positive, and time is within session.
+   * Ensures no live 2D is present, numbers are finite and positive, and time is strictly pre-lock.
    */
   public validateObservation(
     raw: {
@@ -107,11 +147,18 @@ export class LiveObservationBuffer {
       return { isValid: false, reason: `Invalid Market Value '${raw.value}' (must be positive finite number >= 100)` };
     }
 
-    // 5. Determine Session
-    const session: MarketSession = raw.session || (cleanTime < '13:00:00' ? 'AM' : 'PM');
+    // 5. Determine & Verify Session Isolation
+    const inferredSession: MarketSession = cleanTime < '13:00:00' ? 'AM' : 'PM';
+    const session: MarketSession = raw.session || inferredSession;
+    if (raw.session && raw.session !== inferredSession) {
+      return {
+        isValid: false,
+        reason: `Observation time ${cleanTime} does not belong to session ${raw.session}`,
+      };
+    }
     const schedule = SESSION_SCHEDULES[session];
 
-    // 6. Observation Window Check: Must be between market open and lock cutoff
+    // 6. Strict Pre-Lock Observation Window Check: [openTimeString, lockTimeString)
     if (cleanTime < schedule.openTimeString) {
       return {
         isValid: false,
@@ -119,23 +166,40 @@ export class LiveObservationBuffer {
       };
     }
 
-    if (cleanTime > schedule.lockTimeString) {
+    if (cleanTime >= schedule.lockTimeString) {
       return {
         isValid: false,
-        reason: `Observation time ${cleanTime} is after lock cutoff (${schedule.lockTimeString} for ${session})`,
+        reason: `Observation time ${cleanTime} is at or after lock cutoff (${schedule.lockTimeString} for ${session})`,
       };
     }
 
-    // 7. Clock Skew and Staleness Check (if timestamp provided)
+    // 7. Clock Skew, Provenance Timestamp Consistency, and Staleness Check
     const nowBkk = TimezoneContract.toBangkok(currentBangkokTime || new Date());
     const nowMs = nowBkk.epochMillis;
 
-    // Resolve observation instant in canonical Bangkok time
     let obsMs: number;
     let tsStr: string;
 
-    if (raw.timestamp && (raw.timestamp.includes('+') || raw.timestamp.endsWith('Z'))) {
+    if (raw.timestamp !== undefined) {
+      if (typeof raw.timestamp !== 'string' || !raw.timestamp.trim() || Number.isNaN(Date.parse(raw.timestamp))) {
+        return {
+          isValid: false,
+          reason: `Invalid observation timestamp '${raw.timestamp}'`,
+        };
+      }
       const bkk = TimezoneContract.toBangkok(raw.timestamp);
+      if (bkk.dateStr !== raw.date) {
+        return {
+          isValid: false,
+          reason: `Observation timestamp date ${bkk.dateStr} does not match target date ${raw.date}`,
+        };
+      }
+      if (bkk.timeStr < schedule.openTimeString || bkk.timeStr >= schedule.lockTimeString) {
+        return {
+          isValid: false,
+          reason: `Observation timestamp time ${bkk.timeStr} is outside pre-lock window [${schedule.openTimeString}, ${schedule.lockTimeString})`,
+        };
+      }
       obsMs = bkk.epochMillis;
       tsStr = bkk.isoString;
     } else {
@@ -147,6 +211,13 @@ export class LiveObservationBuffer {
     const isStored = raw.source?.startsWith('D1') || raw.source?.startsWith('STORED') || raw.source?.startsWith('HISTORICAL');
 
     if (!Number.isNaN(obsMs)) {
+      if (!isStored && currentBangkokTime !== undefined && raw.date > nowBkk.dateStr) {
+        return {
+          isValid: false,
+          reason: `Observation date ${raw.date} is in the future relative to ${nowBkk.dateStr}`,
+        };
+      }
+
       // Future timestamp rejection (only for unauthenticated incoming live feed)
       if (!isStored && obsMs - nowMs > this.maxForwardClockSkewMs && raw.date >= nowBkk.dateStr) {
         return {
@@ -157,8 +228,8 @@ export class LiveObservationBuffer {
 
       // Staleness check (only if target date is current date and NOT from D1 or stored cache)
       if (!isStored && raw.date === nowBkk.dateStr && nowMs - obsMs > this.maxStalenessMs && cleanTime < nowBkk.timeStr) {
-        // If current time is past lock, historical ticks inside the window remain valid for playback/replay
-        if (nowBkk.timeStr <= schedule.lockTimeString) {
+        // If current time is before lock, enforce max staleness on live ticks
+        if (nowBkk.timeStr < schedule.lockTimeString) {
           const diffMinutes = Math.round((nowMs - obsMs) / 60000);
           if (diffMinutes > 15) {
             return {
@@ -312,12 +383,49 @@ export class LiveObservationBuffer {
   }
 
   /**
+   * Returns true if an observation is a genuine pre-lock live intraday observation
+   * (non-checkpoint provenance, matches target date & session, strictly < lockTime).
+   */
+  public isGenuinePreLockObservation(
+    obs: Pick<LiveObservation, 'date' | 'time' | 'session' | 'set' | 'value' | 'timestamp' | 'source'>,
+    session: MarketSession,
+    date: string
+  ): boolean {
+    if (!obs || obs.date !== date || obs.session !== session) return false;
+    if (!LiveObservationBuffer.isGenuineLiveSource(obs.source)) return false;
+    if (!Number.isFinite(obs.set) || obs.set < 100 || !Number.isFinite(obs.value) || obs.value < 100) {
+      return false;
+    }
+    const schedule = SESSION_SCHEDULES[session];
+    if (!obs.time || obs.time < schedule.openTimeString || obs.time >= schedule.lockTimeString) {
+      return false;
+    }
+    if (obs.timestamp && !Number.isNaN(Date.parse(obs.timestamp))) {
+      const bkk = TimezoneContract.toBangkok(obs.timestamp);
+      if (bkk.dateStr !== date || bkk.timeStr < schedule.openTimeString || bkk.timeStr >= schedule.lockTimeString) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * Returns all observations accumulated for a given session and date.
    */
   public getObservations(session: MarketSession, date: string): LiveObservation[] {
     const sessionMap = this.buffer.get(date);
     if (!sessionMap) return [];
     return [...sessionMap[session]];
+  }
+
+  /**
+   * Returns ONLY genuine pre-lock live observations (strictly excluding checkpoints
+   * such as VERIFIED_RECORD_CHECKPOINT and any unverified/out-of-session ticks).
+   */
+  public getGenuineLiveObservations(session: MarketSession, date: string): LiveObservation[] {
+    return this.getObservations(session, date).filter((obs) =>
+      this.isGenuinePreLockObservation(obs, session, date)
+    );
   }
 
   /**
@@ -337,6 +445,23 @@ export class LiveObservationBuffer {
   }
 
   /**
+   * Returns genuine live observations (non-checkpoint, strictly < lockTime) formatted for prediction engines.
+   * Invariant: Never contains 2D or checkpoint-only records.
+   */
+  public getGenuineEngineFeed(
+    session: MarketSession,
+    date: string
+  ): Array<{ time: string; set: number; value: number; timestamp: string; source?: string }> {
+    return this.getGenuineLiveObservations(session, date).map((obs) => ({
+      time: obs.time,
+      set: obs.set,
+      value: obs.value,
+      timestamp: obs.timestamp,
+      source: obs.source,
+    }));
+  }
+
+  /**
    * Returns the count of authentic observations accumulated for a session.
    */
   public getObservationCount(session: MarketSession, date: string): number {
@@ -344,10 +469,17 @@ export class LiveObservationBuffer {
   }
 
   /**
+   * Returns the count of genuine pre-lock live observations (excluding checkpoints).
+   */
+  public getGenuineLiveObservationCount(session: MarketSession, date: string): number {
+    return this.getGenuineLiveObservations(session, date).length;
+  }
+
+  /**
    * Returns the latest accumulated observation for a session.
    */
   public getLatestObservation(session: MarketSession, date: string): LiveObservation | null {
-    const list = this.getObservations(session, date);
+    const list = this.getGenuineLiveObservations(session, date);
     if (list.length === 0) return null;
     return list[list.length - 1];
   }

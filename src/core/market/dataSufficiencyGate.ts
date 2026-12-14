@@ -74,7 +74,7 @@ export class DataSufficiencyGate {
     const currentMinutes = bkk.totalMinutes;
     const currentTimeStr = bkk.timeStr;
 
-    const observations = buffer.getObservations(session, targetDate);
+    const observations = buffer.getGenuineLiveObservations(session, targetDate);
     const observationCount = observations.length;
     const latestObservation = observationCount > 0 ? observations[observationCount - 1] : null;
 

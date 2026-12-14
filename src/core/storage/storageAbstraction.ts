@@ -7,11 +7,11 @@ import {
   SyncAuditLog,
 } from '../../types/sync';
 import { StoredModelPrediction, PRODUCTION_MODEL_VERSION } from '../../types/prediction';
-import type { D1LiveObservationRecord, D1V2PredictionRecord, D1V2PredictionInput, D1SetLastDigitRecord, D1SetLastDigitInput } from './d1StorageAdapter';
+import type { D1LiveObservationRecord, D1IntradayArchiveRecord, D1V2PredictionRecord, D1V2PredictionInput, D1SetLastDigitRecord, D1SetLastDigitInput } from './d1StorageAdapter';
 import type { ServerSideSetLastDigitResult } from '../prediction/serverSideSetLastDigitCoordinator';
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
 
-export type { D1LiveObservationRecord, D1V2PredictionRecord, D1V2PredictionInput, D1SetLastDigitRecord, D1SetLastDigitInput } from './d1StorageAdapter';
+export type { D1LiveObservationRecord, D1IntradayArchiveRecord, D1V2PredictionRecord, D1V2PredictionInput, D1SetLastDigitRecord, D1SetLastDigitInput } from './d1StorageAdapter';
 
 export interface StorageStats {
   totalVerifiedCount: number;
@@ -85,7 +85,7 @@ export interface IDatasetStorage {
   getV2Prediction(date: string, session: MarketSession): Promise<D1V2PredictionRecord | null>;
   querySetLastDigitSignals(options?: { date?: string; session?: MarketSession; limit?: number }): Promise<D1SetLastDigitRecord[]>;
   getSetLastDigitSignal(date: string, session: MarketSession): Promise<D1SetLastDigitRecord | null>;
-  fetchSetLastDigitSignal(options?: { date?: string; session?: MarketSession; clock?: string }): Promise<ServerSideSetLastDigitResult | null>;
+  fetchSetLastDigitSignal(options?: { date?: string; session?: MarketSession }): Promise<ServerSideSetLastDigitResult | null>;
   clearAll(): Promise<void>;
 }
 
@@ -355,7 +355,6 @@ export class D1ApiStorageAdapter {
   public async fetchSetLastDigitSignal(options?: {
     date?: string;
     session?: MarketSession;
-    clock?: string;
   }): Promise<ServerSideSetLastDigitResult | null> {
     if (!this.isConfigured()) {
       throw new Error('D1 API URL is not configured');
@@ -363,7 +362,6 @@ export class D1ApiStorageAdapter {
     const params = new URLSearchParams();
     if (options?.date) params.append('date', options.date);
     if (options?.session) params.append('session', options.session);
-    if (options?.clock) params.append('clock', options.clock);
 
     const query = params.toString() ? `?${params.toString()}` : '';
     const res = await fetch(`${this.baseUrl}/api/set-last-digit/signal${query}`);
@@ -389,7 +387,15 @@ export class DatasetStorageManager implements IDatasetStorage {
   private sqlDb: SqlJsDatabase | null = null;
   private isSqliteAvailable = false;
   private initPromise: Promise<void> | null = null;
-  private d1Adapter: D1ApiStorageAdapter = new D1ApiStorageAdapter();
+  private d1Adapter: D1ApiStorageAdapter;
+
+  constructor(customD1Adapter?: D1ApiStorageAdapter) {
+    this.d1Adapter = customD1Adapter ?? new D1ApiStorageAdapter();
+  }
+
+  public isD1Configured(): boolean {
+    return this.d1Adapter.isConfigured();
+  }
 
   public async init(): Promise<void> {
     if (this.initPromise) return this.initPromise;
@@ -1436,6 +1442,48 @@ export class DatasetStorageManager implements IDatasetStorage {
     return results;
   }
 
+  /**
+   * Queries V2 predictions while positively reporting whether the Cloudflare D1 remote
+   * endpoint succeeded and whether the returned payload is complete for the reconciliation scope.
+   */
+  public async queryV2PredictionsAuthoritative(options?: {
+    date?: string;
+    session?: MarketSession;
+    limit?: number;
+  }): Promise<{
+    records: D1V2PredictionRecord[];
+    fromD1: boolean;
+    isCompleteForScope: boolean;
+  }> {
+    await this.init();
+
+    if (!this.d1Adapter.isConfigured()) {
+      return {
+        records: [],
+        fromD1: false,
+        isCompleteForScope: false,
+      };
+    }
+
+    try {
+      const records = await this.d1Adapter.queryV2Predictions(options);
+      const hasNarrowFilter = Boolean(options?.date || options?.session);
+      const truncatedByLimit = Boolean(options?.limit && options.limit > 0 && records.length >= options.limit);
+      return {
+        records,
+        fromD1: true,
+        isCompleteForScope: !hasNarrowFilter && !truncatedByLimit && records.length > 0,
+      };
+    } catch (err) {
+      console.warn('[DatasetStorageManager] Remote D1 authoritative predictions query failed:', err);
+      return {
+        records: [],
+        fromD1: false,
+        isCompleteForScope: false,
+      };
+    }
+  }
+
   public async getV2Prediction(date: string, session: MarketSession): Promise<D1V2PredictionRecord | null> {
     const list = await this.queryV2Predictions({ date, session, limit: 1 });
     return list.length > 0 ? list[0] : null;
@@ -1470,6 +1518,48 @@ export class DatasetStorageManager implements IDatasetStorage {
     return results;
   }
 
+  /**
+   * Queries SET Last Digit signals while positively reporting whether D1 responded
+   * and whether the result set is complete for local cache reconciliation.
+   */
+  public async querySetLastDigitSignalsAuthoritative(options?: {
+    date?: string;
+    session?: MarketSession;
+    limit?: number;
+  }): Promise<{
+    records: D1SetLastDigitRecord[];
+    fromD1: boolean;
+    isCompleteForScope: boolean;
+  }> {
+    await this.init();
+
+    if (!this.d1Adapter.isConfigured()) {
+      return {
+        records: [],
+        fromD1: false,
+        isCompleteForScope: false,
+      };
+    }
+
+    try {
+      const records = await this.d1Adapter.querySetLastDigitSignals(options);
+      const hasNarrowFilter = Boolean(options?.date || options?.session);
+      const truncatedByLimit = Boolean(options?.limit && options.limit > 0 && records.length >= options.limit);
+      return {
+        records,
+        fromD1: true,
+        isCompleteForScope: !hasNarrowFilter && !truncatedByLimit && records.length > 0,
+      };
+    } catch (err) {
+      console.warn('[DatasetStorageManager] Remote D1 authoritative SET last digit query failed:', err);
+      return {
+        records: [],
+        fromD1: false,
+        isCompleteForScope: false,
+      };
+    }
+  }
+
   public async getSetLastDigitSignal(date: string, session: MarketSession): Promise<D1SetLastDigitRecord | null> {
     const list = await this.querySetLastDigitSignals({ date, session, limit: 1 });
     return list.length > 0 ? list[0] : null;
@@ -1478,11 +1568,13 @@ export class DatasetStorageManager implements IDatasetStorage {
   public async fetchSetLastDigitSignal(options?: {
     date?: string;
     session?: MarketSession;
-    clock?: string;
   }): Promise<ServerSideSetLastDigitResult | null> {
     if (this.d1Adapter.isConfigured()) {
       try {
-        return await this.d1Adapter.fetchSetLastDigitSignal(options);
+        return await this.d1Adapter.fetchSetLastDigitSignal({
+          date: options?.date,
+          session: options?.session,
+        });
       } catch (err) {
         console.warn('[DatasetStorageManager] Remote D1 fetchSetLastDigitSignal failed:', err);
       }
