@@ -515,11 +515,11 @@ export class AutoWeightedV2Engine {
       if (r.date === targetDate) {
         if (session === 'AM') {
           if (r.isSettlement) return false;
-          if (r.time > '12:00:00') return false;
+          if (r.time >= '12:00:00') return false;
         } else {
           // PM session: exclude target PM settlement and post-lock records
           if (r.isSettlement && r.session === 'PM') return false;
-          if (r.time > '16:00:00') return false;
+          if (r.time >= '16:00:00') return false;
           // Note: Verified today AM settlement is allowed (r.session === 'AM' && r.isSettlement)
         }
       }
@@ -530,28 +530,29 @@ export class AutoWeightedV2Engine {
     let liveFeed: Array<{ time: string; set: number | string; value: number | string }> = [];
 
     if (liveInput instanceof LiveObservationBuffer) {
-      liveFeed = liveInput.getEngineFeed(session, targetDate);
+      liveFeed = liveInput.getGenuineEngineFeed(session, targetDate);
     } else if (Array.isArray(liveInput)) {
-      liveFeed = liveInput;
+      liveFeed = liveInput.filter((obs) => !LiveObservationBuffer.isCheckpointSource((obs as { source?: string })?.source));
     } else if (globalLiveObservationBuffer) {
-      liveFeed = globalLiveObservationBuffer.getEngineFeed(session, targetDate);
+      liveFeed = globalLiveObservationBuffer.getGenuineEngineFeed(session, targetDate);
     }
 
-    // Fallback to static pre-lock checkpoint record ONLY when no live buffered observations exist
+    // Fallback to static pre-lock checkpoint record ONLY when liveInput was not supplied (historical research replay)
     const checkTime = session === 'AM' ? '11:00:00' : '15:00:00';
     const checkRec = safeRecords.find((r) => r.date === targetDate && r.time === checkTime);
-    if (liveFeed.length === 0 && checkRec && checkRec.setNumeric && checkRec.valueNumeric) {
+    if (liveInput === undefined && liveFeed.length === 0 && checkRec && checkRec.setNumeric && checkRec.valueNumeric) {
       liveFeed = [
         { time: checkTime, set: checkRec.setNumeric, value: checkRec.valueNumeric },
       ];
     }
 
-    // Sanitize liveFeed: zero live 2D, enforce within [Open, Lock] window, strictly numeric, chronological sort
+    // Sanitize liveFeed: zero live 2D, enforce strictly within [Open, Lock) window, strictly numeric, chronological sort
     const sessionOpen = session === 'AM' ? '10:00:00' : '14:00:00';
     const sanitizedLiveFeed: Array<{ time: string; set: number; value: number }> = [];
 
     for (const obs of liveFeed) {
-      if (!obs || !obs.time || obs.time < sessionOpen || obs.time > cutoffTime) continue;
+      if (!obs || !obs.time || obs.time < sessionOpen || obs.time >= cutoffTime) continue;
+      if (LiveObservationBuffer.isCheckpointSource((obs as { source?: string }).source)) continue;
 
       const rawSetStr = String(obs.set ?? '').trim();
       const rawValStr = String(obs.value ?? '').trim();

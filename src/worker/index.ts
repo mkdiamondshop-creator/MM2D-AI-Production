@@ -56,6 +56,64 @@ function jsonResponse(data: unknown, status = 200): Response {
 }
 
 /**
+ * Shared authentication helper for operational/mutating Worker endpoints.
+ * Fails closed when env.SYNC_SECRET is missing or empty, and requires a matching
+ * X-Sync-Secret header using standard JavaScript string comparison.
+ */
+function requireOperationalAuth(request: Request, env: Env): Response | null {
+  const configuredSecret = typeof env.SYNC_SECRET === 'string' ? env.SYNC_SECRET : '';
+  if (configuredSecret.trim().length === 0) {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'Server configuration error: SYNC_SECRET is not configured',
+      },
+      503
+    );
+  }
+
+  const providedSecret = request.headers.get('X-Sync-Secret') || request.headers.get('x-sync-secret');
+  if (!providedSecret || providedSecret !== configuredSecret) {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'Unauthorized: Missing or invalid X-Sync-Secret header',
+      },
+      401
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Shared HTTP method guard for operational/mutating Worker endpoints.
+ */
+function requirePostMethod(request: Request, pathname: string): Response | null {
+  if (request.method !== 'POST') {
+    return new Response(
+      JSON.stringify(
+        {
+          success: false,
+          error: `Method Not Allowed: ${pathname} supports POST only`,
+        },
+        null,
+        2
+      ),
+      {
+        status: 405,
+        headers: {
+          ...CORS_HEADERS,
+          Allow: 'POST, OPTIONS',
+        },
+      }
+    );
+  }
+
+  return null;
+}
+
+/**
  * Formats current date in Asia/Bangkok (UTC+7) timezone
  */
 export function getBangkokToday(): string {
@@ -258,10 +316,10 @@ export async function executeLiveCollectionCycle(
     options?.simulatedClock ||
     (options?.targetDate && options?.targetTime ? new Date(`${options.targetDate}T${options.targetTime}+07:00`) : new Date());
 
-  // AM Window: 10:00:00 - 12:00:00 Bangkok (Market Open to Lock)
-  // PM Window: 14:00:00 - 16:00:00 Bangkok (Market Open to Lock)
-  const isAmWindow = time >= '10:00:00' && time <= '12:00:00';
-  const isPmWindow = time >= '14:00:00' && time <= '16:00:00';
+  // AM Window: 10:00:00 - < 12:00:00 Bangkok (Market Open to Lock)
+  // PM Window: 14:00:00 - < 16:00:00 Bangkok (Market Open to Lock)
+  const isAmWindow = time >= '10:00:00' && time < '12:00:00';
+  const isPmWindow = time >= '14:00:00' && time < '16:00:00';
 
   if (!isAmWindow && !isPmWindow && !options?.overrideMarketGate) {
     return {
@@ -653,8 +711,13 @@ export default {
         });
       }
 
-      // GET or POST /api/migrate -> Ensure all D1 tables and indexes exist
+      // POST /api/migrate -> Protected D1 schema migration trigger
       if (pathname === '/api/migrate') {
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
+
         await d1.ensureSchema();
         return jsonResponse({
           success: true,
@@ -706,8 +769,13 @@ export default {
         });
       }
 
-      // POST or GET /api/live/collect -> Server-side live observation collector trigger
+      // POST /api/live/collect -> Protected server-side live observation collector trigger
       if (pathname === '/api/live/collect') {
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
+
         const targetDate = searchParams.get('date') || undefined;
         const targetTime = searchParams.get('time') || undefined;
         const overrideGate = searchParams.get('overrideGate') === 'true' || searchParams.get('force') === 'true';
@@ -721,8 +789,13 @@ export default {
         return jsonResponse(result, result.success ? 200 : 400);
       }
 
-      // POST or GET /api/live/cleanup -> Automatic or manual cleanup of temporary live observations (>24h)
+      // POST /api/live/cleanup -> Protected cleanup of temporary live observations (>24h)
       if (pathname === '/api/live/cleanup') {
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
+
         const hoursParam = searchParams.get('hours');
         const maxAgeHours = hoursParam ? parseFloat(hoursParam) : 24;
         const result = await executeLiveRetentionCleanup(env, { maxAgeHours });
@@ -759,9 +832,12 @@ export default {
             date: p.date,
             session: p.session,
             top10: JSON.parse(p.top10Json || '[]'),
-            isFrozen: true,
+            isFrozen: p.isFrozen === 1,
+            status: p.status,
+            modelVersion: p.modelVersion,
           })),
-          settlements
+          settlements,
+          { authoritativeSync: true }
         );
 
         return jsonResponse({
@@ -771,8 +847,13 @@ export default {
         });
       }
 
-      // POST or GET /api/predict/cycle -> Server-side prediction coordinator execution trigger
+      // POST /api/predict/cycle -> Protected server-side prediction coordinator execution trigger
       if (pathname === '/api/predict/cycle') {
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
+
         const targetDate = searchParams.get('date') || undefined;
         const session = (searchParams.get('session') as MarketSession) || undefined;
         const forceLock = searchParams.get('forceLock') === 'true';
@@ -790,29 +871,81 @@ export default {
         return jsonResponse({ success: true, ...results });
       }
 
-      // GET /api/set-last-digit/signal -> Query or coordinate server-side SET Last Digit signal
+      // GET /api/set-last-digit/signal -> Strictly read-only query of server-side SET Last Digit signal
       if (pathname === '/api/set-last-digit/signal') {
-        const targetDate = searchParams.get('date') || undefined;
-        const session = (searchParams.get('session') as MarketSession) || undefined;
-        const clockParam = searchParams.get('clock') || undefined;
-        const overrideGate = searchParams.get('overrideGate') === 'true' || searchParams.get('force') === 'true';
-        const forceLock = searchParams.get('forceLock') === 'true';
+        if (request.method !== 'GET') {
+          return new Response(
+            JSON.stringify(
+              {
+                success: false,
+                error: 'Method Not Allowed: /api/set-last-digit/signal supports GET only',
+              },
+              null,
+              2
+            ),
+            {
+              status: 405,
+              headers: {
+                ...CORS_HEADERS,
+                Allow: 'GET, OPTIONS',
+              },
+            }
+          );
+        }
+
+        const forbiddenParams = [
+          'forceLock',
+          'overrideGate',
+          'force',
+          'clock',
+          'simulatedClock',
+          'overrideMarketGate',
+        ];
+        const presentForbidden = forbiddenParams.filter((key) => searchParams.has(key));
+        if (presentForbidden.length > 0) {
+          return jsonResponse(
+            {
+              success: false,
+              error: `Bad Request: Override/mutation parameters are forbidden on read-only endpoint (${presentForbidden.join(', ')})`,
+            },
+            400
+          );
+        }
+
+        const rawDate = searchParams.get('date');
+        if (rawDate !== null && rawDate !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+          return jsonResponse(
+            {
+              success: false,
+              error: 'Bad Request: Invalid date format (expected YYYY-MM-DD)',
+            },
+            400
+          );
+        }
+        const targetDate = rawDate && rawDate.length > 0 ? rawDate : undefined;
+
+        const rawSession = searchParams.get('session');
+        if (rawSession !== null && rawSession !== '' && rawSession !== 'AM' && rawSession !== 'PM') {
+          return jsonResponse(
+            {
+              success: false,
+              error: 'Bad Request: Invalid session (expected AM or PM)',
+            },
+            400
+          );
+        }
+        const session =
+          rawSession === 'AM' || rawSession === 'PM' ? (rawSession as MarketSession) : undefined;
 
         if (session) {
-          const result = await ServerSideSetLastDigitCoordinator.coordinateSession(d1, session, {
+          const result = await ServerSideSetLastDigitCoordinator.getReadOnlySessionSignal(d1, session, {
             targetDate,
-            simulatedClock: clockParam,
-            overrideMarketGate: overrideGate,
-            forceLock,
           });
           return jsonResponse({ success: true, ...result });
         }
 
-        const results = await ServerSideSetLastDigitCoordinator.coordinateActiveCycle(d1, {
+        const results = await ServerSideSetLastDigitCoordinator.getReadOnlyActiveCycle(d1, {
           targetDate,
-          simulatedClock: clockParam,
-          overrideMarketGate: overrideGate,
-          forceLock,
         });
         return jsonResponse({ success: true, ...results });
       }
@@ -832,8 +965,13 @@ export default {
         });
       }
 
-      // POST or GET /api/set-last-digit/cycle -> Manual execution trigger for SET Last Digit coordinator
+      // POST /api/set-last-digit/cycle -> Protected execution trigger for SET Last Digit coordinator
       if (pathname === '/api/set-last-digit/cycle') {
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
+
         const targetDate = searchParams.get('date') || undefined;
         const session = (searchParams.get('session') as MarketSession) || undefined;
         const forceLock = searchParams.get('forceLock') === 'true';
@@ -870,40 +1008,24 @@ export default {
         return jsonResponse({ success: true, ...result });
       }
 
-      // POST or GET /api/sync/run -> Protected manual test execution trigger
+      // POST /api/sync/run -> Protected manual test execution trigger
       if (pathname === '/api/sync/run') {
-        const providedSecret = request.headers.get('X-Sync-Secret') || request.headers.get('x-sync-secret');
-        const configuredSecret = env.SYNC_SECRET;
-
-        if (!configuredSecret || !providedSecret || providedSecret !== configuredSecret) {
-          return jsonResponse(
-            {
-              success: false,
-              error: 'Unauthorized: Missing or invalid X-Sync-Secret header',
-            },
-            401
-          );
-        }
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
 
         const targetDate = searchParams.get('date') || undefined;
         const result = await executeSyncCycle(env, targetDate);
         return jsonResponse({ success: true, result });
       }
 
-      // POST or GET /api/backfill/run -> Protected historical backfill execution trigger
+      // POST /api/backfill/run -> Protected historical backfill execution trigger
       if (pathname === '/api/backfill/run') {
-        const providedSecret = request.headers.get('X-Sync-Secret') || request.headers.get('x-sync-secret');
-        const configuredSecret = env.SYNC_SECRET;
-
-        if (!configuredSecret || !providedSecret || providedSecret !== configuredSecret) {
-          return jsonResponse(
-            {
-              success: false,
-              error: 'Unauthorized: Missing or invalid X-Sync-Secret header',
-            },
-            401
-          );
-        }
+        const authError = requireOperationalAuth(request, env);
+        if (authError) return authError;
+        const methodError = requirePostMethod(request, pathname);
+        if (methodError) return methodError;
 
         const startDate = searchParams.get('startDate') || undefined;
         const endDate = searchParams.get('endDate') || undefined;

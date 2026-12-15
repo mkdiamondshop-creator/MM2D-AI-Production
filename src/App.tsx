@@ -31,7 +31,6 @@ import { LockEngine } from './core/prediction/lockEngine';
 import { MarketCalendar } from './core/market/marketCalendar';
 import { MarketOpenGate } from './core/market/marketOpenGate';
 import { TimezoneContract } from './core/market/timezoneUtils';
-import { PRODUCTION_MODEL_VERSION, PredictionStatus } from './types/prediction';
 import { V2Top10View } from './components/V2Top10View';
 import { Header } from './components/Header';
 import { HeroCard } from './components/HeroCard';
@@ -50,12 +49,16 @@ import { BottomNav, NavTab } from './components/BottomNav';
 import { SplashScreen } from './components/SplashScreen';
 import { MarketSession } from './types/market';
 import { globalShadowTracker } from './core/prediction/autoWeightedV2ShadowTracker';
-import { AutoWeightedV2ShadowValidator } from './core/prediction/autoWeightedV2ShadowValidator';
 import { ShadowSessionRecord } from './types/autoWeightedV2';
 import { globalLiveObservationBuffer } from './core/market/liveObservationBuffer';
-import { DataSufficiencyGate, DataSufficiencyState, DataSufficiencyResult } from './core/market/dataSufficiencyGate';
-import { globalTop10HitMissTracker, RollingPerformanceSummary } from './core/prediction/top10HitMissTracker';
-import { globalSetLastDigitObservationTracker } from './core/prediction/setLastDigitObservationTracker';
+import { DataSufficiencyGate, DataSufficiencyState } from './core/market/dataSufficiencyGate';
+import { globalTop10HitMissTracker, Top10HitMissTracker, RollingPerformanceSummary } from './core/prediction/top10HitMissTracker';
+import { globalSetLastDigitObservationTracker, SetLastDigitObservationTracker } from './core/prediction/setLastDigitObservationTracker';
+import {
+  capturePreLockClientSnapshots,
+  promotePreLockSnapshotIfAvailable,
+  resolveV2SessionDisplayRecord,
+} from './core/prediction/clientFrozenSnapshotWorkflow';
 
 LockEngine.setPersistenceHandler((pred) => {
   globalDatasetStorage.saveModelPrediction(pred).catch((err) => {
@@ -142,8 +145,9 @@ export default function App() {
       }
 
       // 2. Fetch latest confirmed recent official results from ThaiStock2D /2d_result API
+      let recentOfficial: RecentDayResult[] = [];
       try {
-        const recentOfficial = await globalOfficialResultAdapter.getRecentOfficialResults(30);
+        recentOfficial = await globalOfficialResultAdapter.getRecentOfficialResults(30);
         if (recentOfficial && recentOfficial.length > 0) {
           setRecentOfficialResults(recentOfficial);
         }
@@ -172,6 +176,23 @@ export default function App() {
       setRecords(fetchedRecords);
       setAuditLogs(fetchedLogs);
 
+      // Build unified verified settlement list (combining storage records + direct recent official settlements)
+      const settlementMergeMap = new Map<string, VerifiedMarketRecord>();
+      for (const r of fetchedRecords) {
+        if (r && r.isSettlement && r.date && (r.session === 'AM' || r.session === 'PM')) {
+          settlementMergeMap.set(`${r.date}_${r.session}`, r);
+        }
+      }
+      for (const day of recentOfficial || []) {
+        if (day.am && day.am.isSettlement && !settlementMergeMap.has(`${day.am.date}_AM`)) {
+          settlementMergeMap.set(`${day.am.date}_AM`, day.am);
+        }
+        if (day.pm && day.pm.isSettlement && !settlementMergeMap.has(`${day.pm.date}_PM`)) {
+          settlementMergeMap.set(`${day.pm.date}_PM`, day.pm);
+        }
+      }
+      const settlementRecordsForTrackers = Array.from(settlementMergeMap.values());
+
       // 5. Hydrate authentic LiveObservationBuffer from D1 server-side collector
       if (!isHolidayOrMarketClosed) {
         try {
@@ -197,53 +218,130 @@ export default function App() {
         }
       }
 
-      // 7. Synchronize 1-week Top-10 HIT/MISS tracking from existing predictions and verified settlements
+      // 7. Synchronize 1-week (latest 5 completed trading days) Top-10 & SET Last Digit trackers
       try {
-        const storedPredictions = await globalDatasetStorage.queryV2Predictions({ limit: 50 });
-        const allRecordedShadow = globalShadowTracker.getAllRecordedSessions();
+        const predResult = await globalDatasetStorage.queryV2PredictionsAuthoritative({ limit: 50 });
+        const predictionMap = new Map<
+          string,
+          {
+            date: string;
+            session: MarketSession;
+            top10: string[];
+            isFrozen?: boolean;
+            status?: string;
+            modelVersion?: string;
+          }
+        >();
 
-        const predictionList: Array<{ date: string; session: MarketSession; top10: string[]; isFrozen?: boolean }> = [];
-        for (const p of storedPredictions) {
-          const t10: string[] = JSON.parse(p.top10Json || '[]');
-          if (t10.length > 0) {
-            predictionList.push({
+        if (!predResult.fromD1 || !predResult.isCompleteForScope) {
+          for (const cached of Top10HitMissTracker.getCachedFrozenPredictions()) {
+            predictionMap.set(`${cached.date}_${cached.session}`, cached);
+          }
+        }
+
+        if (predResult.fromD1 && predResult.records.length > 0) {
+          for (const p of predResult.records) {
+            let t10: string[] = [];
+            try {
+              const parsed = JSON.parse(p.top10Json || '[]');
+              if (Array.isArray(parsed)) t10 = parsed;
+            } catch {
+              t10 = [];
+            }
+            // D1 frozen record always supersedes client cache
+            predictionMap.set(`${p.date}_${p.session}`, {
               date: p.date,
               session: p.session,
               top10: t10,
               isFrozen: p.isFrozen === 1,
-            });
-          }
-        }
-        for (const s of allRecordedShadow) {
-          if (!predictionList.some((p) => p.date === s.targetDate && p.session === s.session)) {
-            predictionList.push({
-              date: s.targetDate,
-              session: s.session,
-              top10: [...s.top10],
-              isFrozen: s.isFrozenAtLock,
+              status: p.status,
+              modelVersion: p.modelVersion,
             });
           }
         }
 
-        const summary = globalTop10HitMissTracker.syncFromExistingData(predictionList, fetchedRecords);
+        const summary = globalTop10HitMissTracker.syncFromExistingData(
+          Array.from(predictionMap.values()),
+          settlementRecordsForTrackers,
+          {
+            authoritativeSync: predResult.isCompleteForScope,
+            d1Available: predResult.fromD1,
+            isCompleteDataset: predResult.isCompleteForScope,
+            queryLimit: 50,
+            currentDate: todayBkk,
+          }
+        );
         setHitMissSummary(summary);
-
-        try {
-          const storedSignals = await globalDatasetStorage.querySetLastDigitSignals({ limit: 20 });
-          if (storedSignals && storedSignals.length > 0) {
-            const formatted = storedSignals.map((s) => ({
-              date: s.date,
-              session: s.session,
-              candidates: JSON.parse(s.candidatesJson || '[]'),
-            }));
-            globalSetLastDigitObservationTracker.syncFromFrozenSignals(formatted, fetchedRecords);
-          }
-        } catch (signalSyncErr) {
-          console.warn('SET Last Digit signals sync notice:', signalSyncErr);
-        }
-        globalSetLastDigitObservationTracker.syncFromOfficialSettlements(fetchedRecords);
       } catch (hitMissErr) {
         console.warn('HIT/MISS sync notice:', hitMissErr);
+        globalTop10HitMissTracker.syncFromExistingData([], settlementRecordsForTrackers, {
+          authoritativeSync: false,
+          d1Available: false,
+          isCompleteDataset: false,
+          currentDate: todayBkk,
+        });
+      }
+
+      try {
+        const signalResult = await globalDatasetStorage.querySetLastDigitSignalsAuthoritative({ limit: 20 });
+        const signalMap = new Map<
+          string,
+          {
+            date: string;
+            session: MarketSession;
+            candidates: string[];
+            isFrozen?: boolean;
+            status?: string;
+            liveObservationsCount?: number;
+          }
+        >();
+
+        if (!signalResult.fromD1 || !signalResult.isCompleteForScope) {
+          for (const cached of SetLastDigitObservationTracker.getCachedFrozenSignals()) {
+            signalMap.set(`${cached.date}_${cached.session}`, cached);
+          }
+        }
+
+        if (signalResult.fromD1 && signalResult.records.length > 0) {
+          for (const s of signalResult.records) {
+            let candidates: string[] = [];
+            try {
+              const parsed = JSON.parse(s.candidatesJson || '[]');
+              if (Array.isArray(parsed)) candidates = parsed;
+            } catch {
+              candidates = [];
+            }
+            // D1 frozen signal always supersedes client cache
+            signalMap.set(`${s.date}_${s.session}`, {
+              date: s.date,
+              session: s.session,
+              candidates,
+              isFrozen: s.isFrozen === 1,
+              status: s.status,
+              liveObservationsCount: s.liveObservationsCount,
+            });
+          }
+        }
+
+        globalSetLastDigitObservationTracker.syncFromFrozenSignals(
+          Array.from(signalMap.values()),
+          settlementRecordsForTrackers,
+          {
+            authoritativeSync: signalResult.isCompleteForScope,
+            d1Available: signalResult.fromD1,
+            isCompleteDataset: signalResult.isCompleteForScope,
+            queryLimit: 20,
+            currentDate: todayBkk,
+          }
+        );
+      } catch (signalSyncErr) {
+        console.warn('SET Last Digit signals sync notice:', signalSyncErr);
+        globalSetLastDigitObservationTracker.syncFromFrozenSignals([], settlementRecordsForTrackers, {
+          authoritativeSync: false,
+          d1Available: false,
+          isCompleteDataset: false,
+          currentDate: todayBkk,
+        });
       }
     } catch (err: any) {
       setError(err?.message || 'Failed to load live data');
@@ -282,11 +380,9 @@ export default function App() {
 
   // AM Settlement record for today (12:01:00 or AM settlement)
   const amResultRecord = todayRecords.find((r) => r.time === '12:01:00' || (r.session === 'AM' && r.isSettlement));
-  const amPreRecord = todayRecords.find((r) => r.time === '11:00:00');
 
   // PM Settlement record for today (16:30:00 or PM settlement)
   const pmResultRecord = todayRecords.find((r) => r.time === '16:30:00' || (r.session === 'PM' && r.isSettlement));
-  const pmPreRecord = todayRecords.find((r) => r.time === '15:00:00');
 
   // Trading Day & Lifecycle Evaluation via MarketCalendar
   const tradingDayEval = MarketCalendar.isTradingDay(bangkokDateStr, records);
@@ -299,38 +395,36 @@ export default function App() {
   const isAmPreOpen = yangonMinutes < 10 * 60 && !isAmLocked && !amResultRecord;
   const isPmPreOpen = yangonMinutes < 14 * 60 && !isPmLocked && !pmResultRecord;
 
-  // Ingest today's verified pre-lock records into LiveObservationBuffer if available
-  useEffect(() => {
-    if (amPreRecord) {
-      globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(amPreRecord);
-    }
-    if (pmPreRecord) {
-      globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(pmPreRecord);
-    }
-  }, [amPreRecord, pmPreRecord]);
-
-  // Authenticated Pre-Lock Live Feeds for AM and PM
+  // Authenticated Pre-Lock Live Feeds for AM and PM (strictly [openTime, lockTime), zero checkpoint leakage)
   const amLiveFeed = React.useMemo(() => {
-    if (amPreRecord) {
-      globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(amPreRecord);
-    }
-    if (liveSnapshot && liveSnapshot.date === bangkokDateStr && liveSnapshot.time >= '10:00:00' && liveSnapshot.time <= '12:00:00') {
+    if (
+      !isAmLocked &&
+      !amResultRecord &&
+      liveSnapshot &&
+      liveSnapshot.date === bangkokDateStr &&
+      liveSnapshot.time >= '10:00:00' &&
+      liveSnapshot.time < '12:00:00'
+    ) {
       globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
     }
-    const buffered = globalLiveObservationBuffer.getEngineFeed('AM', bangkokDateStr);
+    const buffered = globalLiveObservationBuffer.getGenuineEngineFeed('AM', bangkokDateStr);
     return buffered.length > 0 ? buffered : undefined;
-  }, [amPreRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
+  }, [isAmLocked, amResultRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
 
   const pmLiveFeed = React.useMemo(() => {
-    if (pmPreRecord) {
-      globalLiveObservationBuffer.ingestVerifiedCheckpointRecord(pmPreRecord);
-    }
-    if (liveSnapshot && liveSnapshot.date === bangkokDateStr && liveSnapshot.time >= '14:00:00' && liveSnapshot.time <= '16:00:00') {
+    if (
+      !isPmLocked &&
+      !pmResultRecord &&
+      liveSnapshot &&
+      liveSnapshot.date === bangkokDateStr &&
+      liveSnapshot.time >= '14:00:00' &&
+      liveSnapshot.time < '16:00:00'
+    ) {
       globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
     }
-    const buffered = globalLiveObservationBuffer.getEngineFeed('PM', bangkokDateStr);
+    const buffered = globalLiveObservationBuffer.getGenuineEngineFeed('PM', bangkokDateStr);
     return buffered.length > 0 ? buffered : undefined;
-  }, [pmPreRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
+  }, [isPmLocked, pmResultRecord, liveSnapshot, bangkokDateStr, records, currentTime]);
 
   // DataSufficiencyGate Evaluation for AM & PM
   const amSufficiency = React.useMemo(() => {
@@ -383,45 +477,9 @@ export default function App() {
     });
   }, [bangkokDateStr, currentTime, isPmLocked, pmResultRecord, isPmPreOpen, pmLiveFeed]);
 
-  // Deterministic Production Prediction Computation via LockEngine
-  const amPrediction = React.useMemo(() => {
-    if (!records || records.length === 0 || isNonTradingDay || isAmPreOpen || (!amSufficiency.isPredictionPermitted && !isAmLocked && !amResultRecord)) {
-      return null;
-    }
-    try {
-      return LockEngine.getOrFreezePrediction(
-        records,
-        bangkokDateStr,
-        'AM',
-        amLiveFeed,
-        currentTime,
-        PRODUCTION_MODEL_VERSION
-      );
-    } catch {
-      return null;
-    }
-  }, [records, bangkokDateStr, amLiveFeed, currentTime, isNonTradingDay, isAmPreOpen, amSufficiency.isPredictionPermitted, isAmLocked, amResultRecord]);
-
-  const pmPrediction = React.useMemo(() => {
-    if (!records || records.length === 0 || isNonTradingDay || isPmPreOpen || (!pmSufficiency.isPredictionPermitted && !isPmLocked && !pmResultRecord)) {
-      return null;
-    }
-    try {
-      return LockEngine.getOrFreezePrediction(
-        records,
-        bangkokDateStr,
-        'PM',
-        pmLiveFeed,
-        currentTime,
-        PRODUCTION_MODEL_VERSION
-      );
-    } catch {
-      return null;
-    }
-  }, [records, bangkokDateStr, pmLiveFeed, currentTime, isNonTradingDay, isPmPreOpen, pmSufficiency.isPredictionPermitted, isPmLocked, pmResultRecord]);
-
   const [selectedShadowSession, setSelectedShadowSession] = useState<MarketSession>('AM');
   const [shadowRecords, setShadowRecords] = useState<ShadowSessionRecord[]>([]);
+  const preLockSnapshotRef = React.useRef<Map<string, ShadowSessionRecord>>(new Map());
 
   useEffect(() => {
     const unsubscribe = globalShadowTracker.subscribe((recs) => {
@@ -430,113 +488,88 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Automatic Lock Cutoff Snapshot Freeze
+  // Capture genuine pre-lock snapshots ONLY before lock and before settlement.
+  // At/after lock, only promote already-captured pre-lock snapshots without recomputation.
   useEffect(() => {
     if (!records || records.length === 0 || isNonTradingDay) return;
     const check = MarketCalendar.isTradingDay(bangkokDateStr, records, bangkokDateStr);
     if (!check.isTradingDay) return;
-    if (isAmLocked) {
-      const existing = globalShadowTracker.getEvaluation(bangkokDateStr, 'AM');
-      if (!existing || !existing.isFrozenAtLock) {
-        globalShadowTracker.freezeLockSnapshot(bangkokDateStr, 'AM', records, amLiveFeed, currentTime);
-      }
+
+    if (!isAmLocked && !isAmPreOpen && !amResultRecord && amLiveFeed && amLiveFeed.length > 0) {
+      capturePreLockClientSnapshots({
+        targetDate: bangkokDateStr,
+        session: 'AM',
+        historicalRecords: records,
+        liveObservations: amLiveFeed,
+        currentTime,
+        preLockSnapshotStore: preLockSnapshotRef.current,
+      });
+    } else if (isAmLocked) {
+      promotePreLockSnapshotIfAvailable({
+        targetDate: bangkokDateStr,
+        session: 'AM',
+        historicalRecords: records,
+        preLockSnapshotStore: preLockSnapshotRef.current,
+        shadowTracker: globalShadowTracker,
+        hasSettlement: Boolean(amResultRecord?.twod),
+      });
     }
-    if (isPmLocked) {
-      const existing = globalShadowTracker.getEvaluation(bangkokDateStr, 'PM');
-      if (!existing || !existing.isFrozenAtLock) {
-        globalShadowTracker.freezeLockSnapshot(bangkokDateStr, 'PM', records, pmLiveFeed, currentTime);
-      }
+
+    if (!isPmLocked && !isPmPreOpen && !pmResultRecord && pmLiveFeed && pmLiveFeed.length > 0) {
+      capturePreLockClientSnapshots({
+        targetDate: bangkokDateStr,
+        session: 'PM',
+        historicalRecords: records,
+        liveObservations: pmLiveFeed,
+        currentTime,
+        preLockSnapshotStore: preLockSnapshotRef.current,
+      });
+    } else if (isPmLocked) {
+      promotePreLockSnapshotIfAvailable({
+        targetDate: bangkokDateStr,
+        session: 'PM',
+        historicalRecords: records,
+        preLockSnapshotStore: preLockSnapshotRef.current,
+        shadowTracker: globalShadowTracker,
+        hasSettlement: Boolean(pmResultRecord?.twod),
+      });
     }
-  }, [isAmLocked, isPmLocked, records, amLiveFeed, pmLiveFeed, bangkokDateStr, currentTime, isNonTradingDay]);
+  }, [
+    isAmLocked,
+    isPmLocked,
+    isAmPreOpen,
+    isPmPreOpen,
+    amResultRecord,
+    pmResultRecord,
+    records,
+    amLiveFeed,
+    pmLiveFeed,
+    bangkokDateStr,
+    currentTime,
+    isNonTradingDay,
+  ]);
 
   const getV2RecordForSession = (session: MarketSession) => {
-    if (!records || records.length === 0 || isNonTradingDay) return null;
-    const dayCheck = MarketCalendar.isTradingDay(bangkokDateStr, records, bangkokDateStr);
-    if (!dayCheck.isTradingDay) return null;
-
+    if (isNonTradingDay) return null;
     const isLocked = session === 'AM' ? isAmLocked : isPmLocked;
     const isPreOpen = session === 'AM' ? isAmPreOpen : isPmPreOpen;
     const liveFeed = session === 'AM' ? amLiveFeed : pmLiveFeed;
     const sufficiency = session === 'AM' ? amSufficiency : pmSufficiency;
     const settlementRecord = session === 'AM' ? amResultRecord : pmResultRecord;
 
-    // Server-Side First: Check if server-side prediction exists from D1
-    if (isNonTradingDay) return null;
-    const serverTracked = globalShadowTracker.getEvaluation(bangkokDateStr, session);
-    if (serverTracked) {
-      if (settlementRecord && settlementRecord.twod) {
-        if (serverTracked.settlementComparison) {
-          return serverTracked;
-        }
-        try {
-          const evaluated = AutoWeightedV2ShadowValidator.evaluateSettlement(serverTracked, records);
-          globalShadowTracker.hydrateRecord(evaluated);
-          return evaluated;
-        } catch (err) {
-          console.warn('Settlement evaluation notice:', err);
-        }
-      }
-      return serverTracked;
-    }
-
-    // 1. If settlement exists today, evaluate against the frozen snapshot
-    if (settlementRecord && settlementRecord.twod) {
-      const todayTracked = globalShadowTracker.getEvaluation(bangkokDateStr, session);
-      if (todayTracked && todayTracked.settlementComparison) {
-        return todayTracked;
-      }
-      try {
-        const evaluated = globalShadowTracker.evaluateAndRecord(bangkokDateStr, session, records, liveFeed);
-        if (evaluated) return evaluated;
-      } catch (err) {
-        console.warn('Auto-evaluation notice:', err);
-      }
-    }
-
-    // 2. If session is locked, retrieve or create the frozen snapshot
-    if (isLocked) {
-      const todayTracked = globalShadowTracker.getEvaluation(bangkokDateStr, session);
-      if (todayTracked && todayTracked.isFrozenAtLock) {
-        return todayTracked;
-      }
-      const validatorFrozen = AutoWeightedV2ShadowValidator.getFrozenSnapshot(bangkokDateStr, session);
-      if (validatorFrozen) {
-        return validatorFrozen;
-      }
-      try {
-        return globalShadowTracker.freezeLockSnapshot(bangkokDateStr, session, records, liveFeed, currentTime);
-      } catch (err) {
-        console.warn('Auto-freeze notice:', err);
-      }
-    }
-
-    // 3. Pre-open check: strictly show NO prediction before session open
-    // AM before 10:00 MMT → null (no prediction)
-    // PM before 14:00 MMT → null (no prediction)
-    if (isPreOpen) {
-      return null;
-    }
-
-    // 4. Data Sufficiency Gate check:
-    // Only show prediction if sufficiency allows it (EARLY_PREDICTION_READY or REFINING)
-    // If AWAITING_DATA (0 ticks or before open) → return null (no prediction)
-    if (!sufficiency.isPredictionPermitted || sufficiency.state === 'AWAITING_DATA') {
-      return null;
-    }
-
-    // 5. Active session with valid live data:
-    // Generate live-conditioned V2 ensemble (Early Prediction or Refining)
-    try {
-      return AutoWeightedV2ShadowValidator.generateShadowPrediction(
-        records,
-        bangkokDateStr,
-        session,
-        liveFeed,
-        currentTime
-      );
-    } catch {
-      return null;
-    }
+    return resolveV2SessionDisplayRecord({
+      targetDate: bangkokDateStr,
+      session,
+      historicalRecords: records,
+      liveFeed,
+      sufficiency,
+      isLocked,
+      isPreOpen,
+      settlementRecord,
+      currentTime,
+      preLockSnapshotStore: preLockSnapshotRef.current,
+      shadowTracker: globalShadowTracker,
+    });
   };
 
   const amV2Record = React.useMemo(() => getV2RecordForSession('AM'), [
@@ -831,7 +864,7 @@ export default function App() {
             <LiveMarketCard
               liveSnapshot={liveSnapshot}
               liveStatus={liveSourceStatus}
-              recentObservations={globalLiveObservationBuffer.getObservations(selectedShadowSession, bangkokDateStr)}
+              recentObservations={globalLiveObservationBuffer.getGenuineLiveObservations(selectedShadowSession, bangkokDateStr)}
             />
 
             {/* E, F, G. Selected Session Prediction Card & Official Result Card */}

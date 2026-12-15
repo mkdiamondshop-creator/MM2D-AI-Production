@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "worker:build": "esbuild src/worker/index.ts --bundle --platform=neutral --format=esm --outfile=dist/worker.js",
+    "worker:build": "node ./node_modules/esbuild/bin/esbuild src/worker/index.ts --bundle --platform=neutral --format=esm --outfile=dist/worker.js",
     "worker:deploy": "wrangler deploy",
     "d1:apply-schema": "npx wrangler d1 execute mm2d-production-db --file=./schema.sql --remote"
   },

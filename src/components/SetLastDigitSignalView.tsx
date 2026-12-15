@@ -12,18 +12,22 @@ import {
   Sparkles,
   CalendarOff,
 } from 'lucide-react';
-import { VerifiedMarketRecord } from '../types/market';
+import { MarketSession, VerifiedMarketRecord } from '../types/market';
 import { SetLastDigitSignalV1 } from '../core/prediction/setLastDigitSignalV1';
 import { globalLiveObservationBuffer } from '../core/market/liveObservationBuffer';
 import {
   globalSetLastDigitObservationTracker,
+  SetLastDigitObservationTracker,
   SetLastDigitObservationSummary,
 } from '../core/prediction/setLastDigitObservationTracker';
-import { MarketCalendar } from '../core/market/marketCalendar';
 import { globalDatasetStorage } from '../core/storage/storageAbstraction';
 import { TimezoneContract } from '../core/market/timezoneUtils';
 import type { ServerSideSetLastDigitResult } from '../core/prediction/serverSideSetLastDigitCoordinator';
 import { LiveMarketSnapshot } from '../types/liveSource';
+import {
+  resolveSetLastDigitViewSignal,
+  syncPreLockSetLastDigitCache,
+} from '../core/prediction/clientFrozenSnapshotWorkflow';
 
 interface SetLastDigitSignalViewProps {
   records: VerifiedMarketRecord[];
@@ -58,28 +62,28 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
     holidayName,
   } = eligibility;
 
-  // Ingest incoming live snapshot into global buffer if within active market session window
+  // Ingest incoming live snapshot into global buffer ONLY strictly pre-lock within open window
   useEffect(() => {
     if (liveSnapshot && targetDate && eligibleSession && liveSnapshot.date === targetDate) {
       const openTime = eligibleSession === 'AM' ? '10:00:00' : '14:00:00';
       const lockTime = eligibleSession === 'AM' ? '12:00:00' : '16:00:00';
-      if (liveSnapshot.time >= openTime && liveSnapshot.time <= lockTime) {
+      if (liveSnapshot.time >= openTime && liveSnapshot.time < lockTime) {
         globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
       }
     }
   }, [liveSnapshot, targetDate, eligibleSession, currentTime]);
 
-  // Retrieve eligible pre-lock live observations for today and eligible session (reacts to live updates)
+  // Retrieve genuine pre-lock live observations for today and eligible session (reacts to live updates)
   const liveObservations = useMemo(() => {
     if (!targetDate || !eligibleSession) return [];
     if (liveSnapshot && liveSnapshot.date === targetDate) {
       const openTime = eligibleSession === 'AM' ? '10:00:00' : '14:00:00';
       const lockTime = eligibleSession === 'AM' ? '12:00:00' : '16:00:00';
-      if (liveSnapshot.time >= openTime && liveSnapshot.time <= lockTime) {
+      if (liveSnapshot.time >= openTime && liveSnapshot.time < lockTime) {
         globalLiveObservationBuffer.ingestSnapshot(liveSnapshot, currentTime);
       }
     }
-    return globalLiveObservationBuffer.getObservations(eligibleSession, targetDate);
+    return globalLiveObservationBuffer.getGenuineLiveObservations(eligibleSession, targetDate);
   }, [eligibleSession, targetDate, liveSnapshot, currentTime]);
 
   // Server-side SET Last Digit Signal state
@@ -109,109 +113,31 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
     };
   }, [targetDate, eligibleSession]);
 
-  // Resolve isolated SET Last Digit Signal V1 prediction (prioritizes server-side result; strictly enforces lock boundaries)
+  // Resolve isolated SET Last Digit Signal V1 display state (prioritizes server-side result; zero post-lock recomputation)
   const signalResult = useMemo(() => {
-    if (!targetDate || !eligibleSession) {
-      return null;
-    }
+    return resolveSetLastDigitViewSignal({
+      targetDate,
+      eligibleSession,
+      lockTimeString,
+      serverSignal,
+      currentTime,
+      liveObservations,
+      records,
+    });
+  }, [targetDate, eligibleSession, serverSignal, currentTime, liveObservations, records, lockTimeString]);
 
-    const clock = currentTime ? TimezoneContract.toBangkok(currentTime) : TimezoneContract.toBangkok(new Date());
-    const openTime = eligibleSession === 'AM' ? '10:00:00' : '14:00:00';
-    const lockTime = eligibleSession === 'AM' ? '12:00:00' : '16:00:00';
-    const isToday = clock.dateStr === targetDate;
-    const isBeforeOpen = isToday && clock.timeStr < openTime;
-    const isPastLock = (isToday && clock.timeStr >= lockTime) || (targetDate < clock.dateStr);
-
-    const acceptedObservations = liveObservations;
-    const observationCount = acceptedObservations.length;
-    const acceptedLiveSet = observationCount > 0 ? acceptedObservations[observationCount - 1].set : null;
-
-    // If authoritative server signal is available from Cloudflare Worker, consume it directly
-    if (serverSignal) {
-      // If serverSignal is locked, use its frozen candidates.
-      // If serverSignal is not locked, strictly output [] candidates before lock!
-      const candidates = serverSignal.isLocked ? (serverSignal.candidates || []) : [];
-      const liveSet = serverSignal.liveSetObserved !== null ? serverSignal.liveSetObserved : acceptedLiveSet;
-      const obsCount = serverSignal.liveObservationCount ?? observationCount;
-      return {
-        status: serverSignal.status,
-        isLocked: serverSignal.isLocked,
-        candidates: candidates.map((digit, idx) => ({
-          digit,
-          probability: Math.max(0.2, (candidates.length - idx) / (candidates.length * 1.5)),
-          rank: idx + 1,
-        })),
-        candidateCount: candidates.length,
-        liveSetObserved: liveSet,
-        liveObservationCount: obsCount,
-        distribution: Array.from({ length: 10 }, (_, i) => ({
-          digit: String(i),
-          probability: candidates.includes(String(i)) ? 0.25 : 0.1,
-        })),
-        evidenceSummary: {
-          confidenceLevel: 'HIGH',
-          rationale: `Server-side autonomous pipeline: ${serverSignal.status}`,
-        },
-      };
-    }
-
-    // Client-side fallback: strictly enforce server-side candidate display rules
-    if (isBeforeOpen) {
-      return {
-        status: 'WAITING_FOR_MARKET_OPEN' as const,
-        isLocked: false,
-        candidates: [],
-        candidateCount: 0,
-        liveSetObserved: null,
-        liveObservationCount: 0,
-        distribution: Array.from({ length: 10 }, (_, i) => ({ digit: String(i), probability: 0.1 })),
-        evidenceSummary: {
-          confidenceLevel: 'BALANCED',
-          rationale: `Waiting for market open (${eligibleSession === 'AM' ? '10:00 AM' : '2:00 PM'} BKK)`,
-        },
-      };
-    }
-
-    if (!isPastLock) {
-      // Market open -> lock boundary: "LIVE_ANALYSIS"
-      // IMPORTANT: Strictly NO candidate prediction digits displayed before lock!
-      return {
-        status: 'LIVE_ANALYSIS' as const,
-        isLocked: false,
-        candidates: [],
-        candidateCount: 0,
-        liveSetObserved: acceptedLiveSet,
-        liveObservationCount: observationCount,
-        distribution: Array.from({ length: 10 }, (_, i) => ({ digit: String(i), probability: 0.1 })),
-        evidenceSummary: {
-          confidenceLevel: 'BALANCED',
-          rationale: observationCount > 0
-            ? `Analyzing ${observationCount} live SET observation${observationCount === 1 ? '' : 's'}. Candidate digits freeze at ${lockTimeString} BKK.`
-            : `Awaiting verified intraday ticks. Candidate digits freeze at ${lockTimeString} BKK.`,
-        },
-      };
-    }
-
-    // At or after lock: calculate final frozen candidates
-    const localPred = SetLastDigitSignalV1.predict({
+  // Capture/cache client fallback signal strictly BEFORE lock & settlement
+  useEffect(() => {
+    if (!targetDate || !eligibleSession) return;
+    syncPreLockSetLastDigitCache({
       targetDate,
       session: eligibleSession,
       historicalRecords: records,
-      liveObservations: acceptedObservations,
+      liveObservations,
       currentTime,
+      serverSignal,
     });
-
-    return {
-      status: 'FINAL_LOCKED' as const,
-      isLocked: true,
-      candidates: localPred.candidates,
-      candidateCount: localPred.candidateCount,
-      liveSetObserved: localPred.liveSetObserved !== null ? localPred.liveSetObserved : acceptedLiveSet,
-      liveObservationCount: localPred.liveObservationCount,
-      distribution: localPred.distribution,
-      evidenceSummary: localPred.evidenceSummary,
-    };
-  }, [targetDate, eligibleSession, serverSignal, currentTime, liveObservations, records, lockTimeString]);
+  }, [serverSignal, targetDate, eligibleSession, records, liveObservations, currentTime]);
 
   const [observationSummary, setObservationSummary] = useState<SetLastDigitObservationSummary>(() =>
     globalSetLastDigitObservationTracker.getSummary()
@@ -220,56 +146,103 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
   const distinctTradingDays = useMemo(() => {
     const dates = new Set<string>();
     for (const r of observationSummary.records) {
-      if (
-        r.date &&
-        !MarketCalendar.isWeekend(r.date) &&
-        MarketCalendar.isTradingDay(r.date).isTradingDay
-      ) {
+      if (r.date) {
         dates.add(r.date);
       }
     }
-    for (const r of records) {
-      if (
-        r.date &&
-        !MarketCalendar.isWeekend(r.date) &&
-        MarketCalendar.isTradingDay(r.date).isTradingDay
-      ) {
+    for (const r of observationSummary.notEvaluableRecords) {
+      if (r.date) {
         dates.add(r.date);
       }
     }
     return Array.from(dates)
       .sort((a, b) => b.localeCompare(a))
       .slice(0, 5);
-  }, [observationSummary.records, records]);
+  }, [observationSummary.records, observationSummary.notEvaluableRecords]);
 
   useEffect(() => {
     return globalSetLastDigitObservationTracker.subscribe(setObservationSummary);
   }, []);
 
   useEffect(() => {
+    let active = true;
     const fetchHistory = async () => {
+      if (!records || records.length === 0) return;
+      const todayBkk = (
+        currentTime ? TimezoneContract.toBangkok(currentTime) : TimezoneContract.toBangkok(new Date())
+      ).dateStr;
+
       try {
-        const stored = await globalDatasetStorage.querySetLastDigitSignals({ limit: 10 });
-        if (stored && stored.length > 0) {
-          const formatted = stored.map((s) => ({
-            date: s.date,
-            session: s.session,
-            candidates: JSON.parse(s.candidatesJson || '[]'),
-          }));
-          globalSetLastDigitObservationTracker.syncFromFrozenSignals(formatted, records);
+        const signalResult = await globalDatasetStorage.querySetLastDigitSignalsAuthoritative({ limit: 20 });
+        if (!active) return;
+
+        const signalMap = new Map<
+          string,
+          {
+            date: string;
+            session: MarketSession;
+            candidates: string[];
+            isFrozen?: boolean;
+            status?: string;
+            liveObservationsCount?: number;
+          }
+        >();
+
+        if (!signalResult.fromD1 || !signalResult.isCompleteForScope) {
+          for (const cached of SetLastDigitObservationTracker.getCachedFrozenSignals()) {
+            signalMap.set(`${cached.date}_${cached.session}`, cached);
+          }
         }
+
+        if (signalResult.fromD1 && signalResult.records.length > 0) {
+          for (const s of signalResult.records) {
+            let candidates: string[] = [];
+            try {
+              const parsed = JSON.parse(s.candidatesJson || '[]');
+              if (Array.isArray(parsed)) candidates = parsed;
+            } catch {
+              candidates = [];
+            }
+            // D1 frozen signal always supersedes client cache
+            signalMap.set(`${s.date}_${s.session}`, {
+              date: s.date,
+              session: s.session,
+              candidates,
+              isFrozen: s.isFrozen === 1,
+              status: s.status,
+              liveObservationsCount: s.liveObservationsCount,
+            });
+          }
+        }
+
+        globalSetLastDigitObservationTracker.syncFromFrozenSignals(
+          Array.from(signalMap.values()),
+          records,
+          {
+            authoritativeSync: signalResult.isCompleteForScope,
+            d1Available: signalResult.fromD1,
+            isCompleteDataset: signalResult.isCompleteForScope,
+            queryLimit: 20,
+            currentDate: todayBkk,
+          }
+        );
       } catch {
-        // graceful
+        // Offline / query failure: preserve existing genuine cached state & populate NOT_EVALUABLE completed slots
+        if (!active) return;
+        const cachedSignals = SetLastDigitObservationTracker.getCachedFrozenSignals();
+        globalSetLastDigitObservationTracker.syncFromFrozenSignals(cachedSignals, records, {
+          authoritativeSync: false,
+          d1Available: false,
+          isCompleteDataset: false,
+          currentDate: todayBkk,
+        });
       }
     };
     fetchHistory();
-  }, [records]);
-
-  useEffect(() => {
-    if (records && records.length > 0) {
-      globalSetLastDigitObservationTracker.syncFromOfficialSettlements(records);
-    }
-  }, [records]);
+    return () => {
+      active = false;
+    };
+  }, [records, currentTime]);
 
   return (
     <div id="mm2d-set-last-digit-view" className="space-y-6 pb-24 animate-in fade-in duration-150">
@@ -483,16 +456,24 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
                       <div className="w-full space-y-1.5 mt-1">
                         <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
                           <span>Evidence</span>
-                          <span className="font-bold text-indigo-300">
-                            {(cand.probability * 100).toFixed(1)}%
-                          </span>
+                          {typeof cand.probability === 'number' ? (
+                            <span className="font-bold text-indigo-300">
+                              {(cand.probability * 100).toFixed(1)}%
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 font-sans">
+                              Probability unavailable
+                            </span>
+                          )}
                         </div>
-                        <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
-                          <div
-                            className="bg-indigo-400 h-1.5 rounded-full transition-all duration-500"
-                            style={{ width: `${Math.min(100, Math.max(5, cand.probability * 100))}%` }}
-                          />
-                        </div>
+                        {typeof cand.probability === 'number' && (
+                          <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                            <div
+                              className="bg-indigo-400 h-1.5 rounded-full transition-all duration-500"
+                              style={{ width: `${Math.min(100, Math.max(5, cand.probability * 100))}%` }}
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -544,59 +525,68 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
             </div>
           </div>
 
-          {/* Complete Digits 0-9 Probability Distribution (Rendered only at or after final lock) */}
-          {signalResult.isLocked && signalResult.distribution && signalResult.distribution.length > 0 && (
-            <div className="bg-[#0B0E17]/90 border border-slate-800/80 rounded-2xl p-4 sm:p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Full Decimal Digit Probability Spectrum (၀ မှ ၉)
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono">
-                  {signalResult.evidenceSummary.confidenceLevel} Confidence
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                {signalResult.distribution.map((item) => {
-                  const isSelected = signalResult.candidates.some((c) => c.digit === item.digit);
-                  return (
-                    <div
-                      key={item.digit}
-                      className={`p-2.5 rounded-xl border transition-all ${
-                        isSelected
-                          ? 'bg-indigo-950/40 border-indigo-500/50 shadow-md'
-                          : 'bg-slate-900/50 border-slate-800/70'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between text-xs font-mono">
-                        <span className={`font-bold ${isSelected ? 'text-indigo-300' : 'text-slate-300'}`}>
-                          Digit {item.digit}
-                        </span>
-                        <span className={isSelected ? 'text-indigo-400 font-bold' : 'text-slate-500'}>
-                          {(item.probability * 100).toFixed(1)}%
-                        </span>
-                      </div>
-                      <div className="w-full bg-slate-800 rounded-full h-1 mt-1.5 overflow-hidden">
-                        <div
-                          className={`h-1 rounded-full ${isSelected ? 'bg-indigo-400' : 'bg-slate-600'}`}
-                          style={{ width: `${Math.min(100, Math.max(3, item.probability * 100))}%` }}
-                        />
-                      </div>
+          {/* Complete Digits 0-9 Probability Distribution (Rendered only when genuine probabilities exist) */}
+          {signalResult.isLocked && signalResult.candidateCount > 0 && (
+            signalResult.distribution && signalResult.distribution.length > 0 ? (
+              <div className="bg-[#0B0E17]/90 border border-slate-800/80 rounded-2xl p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                    Full Decimal Digit Probability Spectrum (၀ မှ ၉)
+                  </div>
+                  {signalResult.evidenceSummary.confidenceLevel && (
+                    <div className="text-[11px] text-slate-400 font-mono">
+                      {signalResult.evidenceSummary.confidenceLevel} Confidence
                     </div>
-                  );
-                })}
-              </div>
+                  )}
+                </div>
 
-              <p className="text-[11px] text-slate-400 leading-relaxed pt-1">
-                {signalResult.evidenceSummary.rationale}
-              </p>
-            </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  {signalResult.distribution.map((item) => {
+                    const isSelected = signalResult.candidates.some((c) => c.digit === item.digit);
+                    return (
+                      <div
+                        key={item.digit}
+                        className={`p-2.5 rounded-xl border transition-all ${
+                          isSelected
+                            ? 'bg-indigo-950/40 border-indigo-500/50 shadow-md'
+                            : 'bg-slate-900/50 border-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs font-mono">
+                          <span className={`font-bold ${isSelected ? 'text-indigo-300' : 'text-slate-300'}`}>
+                            Digit {item.digit}
+                          </span>
+                          <span className={isSelected ? 'text-indigo-400 font-bold' : 'text-slate-500'}>
+                            {(item.probability * 100).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="w-full bg-slate-800 rounded-full h-1 mt-1.5 overflow-hidden">
+                          <div
+                            className={`h-1 rounded-full ${isSelected ? 'bg-indigo-400' : 'bg-slate-600'}`}
+                            style={{ width: `${Math.min(100, Math.max(3, item.probability * 100))}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[11px] text-slate-400 leading-relaxed pt-1">
+                  {signalResult.evidenceSummary.rationale}
+                </p>
+              </div>
+            ) : (
+              <div className="bg-[#0B0E17]/90 border border-slate-800/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-400">
+                <span>Full Decimal Digit Probability Spectrum: Probability unavailable</span>
+                <span className="font-mono text-[11px] text-slate-500">{signalResult.evidenceSummary.rationale}</span>
+              </div>
+            )
           )}
         </>
       )}
 
       {/* 3. Production Observation Performance: 5 Trading Days / 10 Sessions Max (Rendered whether market is open or closed) */}
-      {(observationSummary.sessionCount > 0 || distinctTradingDays.length > 0) && (
+      {(observationSummary.sessionCount > 0 || observationSummary.notEvaluableRecords.length > 0 || distinctTradingDays.length > 0) && (
         <div className="bg-[#0B0E17]/90 border border-slate-800/80 rounded-2xl p-4 sm:p-5 space-y-3.5 shadow-xl backdrop-blur-md">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
@@ -604,7 +594,7 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
               <span>Production Observation Record (SET Decimal Last Digit)</span>
             </div>
             <span className="text-[11px] font-mono text-cyan-400 font-bold">
-              5 Trading Days / 10 Sessions Max &bull; {observationSummary.sessionCount} Tracked
+              5 Trading Days / {observationSummary.sessionCount} Evaluated
             </span>
           </div>
 
@@ -613,30 +603,30 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 space-y-0.5">
               <div className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">AM HIT</div>
               <div className="text-sm font-mono font-black text-cyan-400">
-                AM HIT: {observationSummary.am.hitCount}/5
+                {observationSummary.am.ratioText}
               </div>
               <div className="text-[10px] text-slate-500 font-mono">
-                {observationSummary.am.hitRatePercent}% Accuracy
+                {observationSummary.am.total > 0 ? `${observationSummary.am.hitRatePercent}% Accuracy` : '— Accuracy'}
               </div>
             </div>
 
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 space-y-0.5">
               <div className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">PM HIT</div>
               <div className="text-sm font-mono font-black text-purple-400">
-                PM HIT: {observationSummary.pm.hitCount}/5
+                {observationSummary.pm.ratioText}
               </div>
               <div className="text-[10px] text-slate-500 font-mono">
-                {observationSummary.pm.hitRatePercent}% Accuracy
+                {observationSummary.pm.total > 0 ? `${observationSummary.pm.hitRatePercent}% Accuracy` : '— Accuracy'}
               </div>
             </div>
 
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-2.5 space-y-0.5">
               <div className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">TOTAL HIT</div>
               <div className="text-sm font-mono font-black text-emerald-400">
-                TOTAL HIT: {observationSummary.overall.hitCount}/10
+                {observationSummary.overall.ratioText}
               </div>
               <div className="text-[10px] text-slate-500 font-mono">
-                {observationSummary.overall.hitRatePercent}% Combined
+                {observationSummary.overall.total > 0 ? `${observationSummary.overall.hitRatePercent}% Combined` : '— Combined'}
               </div>
             </div>
           </div>
@@ -650,8 +640,11 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
               <div className="space-y-1.5">
                 {distinctTradingDays.map((dateStr) => {
                   const dayRecords = observationSummary.records.filter((r) => r.date === dateStr);
+                  const dayNotEval = observationSummary.notEvaluableRecords.filter((r) => r.date === dateStr);
                   const am = dayRecords.find((r) => r.session === 'AM');
                   const pm = dayRecords.find((r) => r.session === 'PM');
+                  const amNotEval = dayNotEval.find((r) => r.session === 'AM');
+                  const pmNotEval = dayNotEval.find((r) => r.session === 'PM');
                   return (
                     <div
                       key={dateStr}
@@ -673,9 +666,16 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
                             >
                               {am.status} ([{am.candidateDigits.join(', ')}] vs {am.officialSetLastDigit})
                             </span>
+                          ) : amNotEval ? (
+                            <span
+                              className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-amber-300/90 border border-slate-700/80"
+                              title={amNotEval.reason}
+                            >
+                              NOT EVALUABLE (SET: {amNotEval.officialSetLastDigit})
+                            </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-amber-300/80 border border-slate-700/80">
-                              Prediction unavailable / Not recorded
+                            <span className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-slate-400 border border-slate-700/80">
+                              Waiting / Not recorded
                             </span>
                           )}
                         </div>
@@ -694,9 +694,16 @@ export const SetLastDigitSignalView: React.FC<SetLastDigitSignalViewProps> = ({
                             >
                               {pm.status} ([{pm.candidateDigits.join(', ')}] vs {pm.officialSetLastDigit})
                             </span>
+                          ) : pmNotEval ? (
+                            <span
+                              className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-amber-300/90 border border-slate-700/80"
+                              title={pmNotEval.reason}
+                            >
+                              NOT EVALUABLE (SET: {pmNotEval.officialSetLastDigit})
+                            </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-amber-300/80 border border-slate-700/80">
-                              Prediction unavailable / Not recorded
+                            <span className="px-2 py-0.5 rounded text-[10px] font-sans bg-slate-800/90 text-slate-400 border border-slate-700/80">
+                              Waiting / Not recorded
                             </span>
                           )}
                         </div>

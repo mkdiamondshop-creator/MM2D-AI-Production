@@ -208,11 +208,11 @@ describe('Step 60: Top-10 HIT/MISS Tracking System (1-Week Observation)', () => 
     assert.equal((record as any).rank, undefined);
   });
 
-  it('7. syncFromExistingData correctly reconciles predictions with verified settlement records', () => {
+  it('7. syncFromExistingData correctly reconciles strictly frozen predictions with verified settlement records', () => {
     const predictions = [
-      { date: '2026-10-01', session: 'AM' as const, top10: ['12', '34', '56'] },
-      { date: '2026-10-01', session: 'PM' as const, top10: ['78', '90', '11'] },
-      { date: '2026-10-02', session: 'AM' as const, top10: ['22', '33', '44'] },
+      { date: '2026-10-01', session: 'AM' as const, top10: ['12', '34', '56'], isFrozen: true, status: 'OFFICIAL_RESULT_AVAILABLE', modelVersion: 'AUTO_WEIGHTED_V2' },
+      { date: '2026-10-01', session: 'PM' as const, top10: ['78', '90', '11'], isFrozen: true, status: 'OFFICIAL_RESULT_AVAILABLE', modelVersion: 'AUTO_WEIGHTED_V2' },
+      { date: '2026-10-02', session: 'AM' as const, top10: ['22', '33', '44'], isFrozen: true, status: 'OFFICIAL_RESULT_AVAILABLE', modelVersion: 'AUTO_WEIGHTED_V2' },
     ];
 
     const officialRecords: VerifiedMarketRecord[] = [
@@ -280,7 +280,13 @@ describe('Step 60: Top-10 HIT/MISS Tracking System (1-Week Observation)', () => 
 
     const summary = tracker.syncFromExistingData(predictions, officialRecords);
     assert.equal(summary.am.hitCount, 2);
+    assert.equal(summary.am.total, 2);
+    assert.equal(summary.am.ratioText, 'HIT 2/2');
     assert.equal(summary.pm.hitCount, 0);
+    assert.equal(summary.pm.total, 1);
+    assert.equal(summary.pm.ratioText, 'HIT 0/1');
     assert.equal(summary.overall.hitCount, 2);
+    assert.equal(summary.overall.total, 3);
+    assert.equal(summary.overall.ratioText, 'HIT 2/3');
   });
 });

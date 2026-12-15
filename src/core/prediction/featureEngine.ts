@@ -7,7 +7,9 @@ import {
   FeatureExtractionResult,
 } from '../../types/prediction';
 import { StatisticalEngine } from './statisticalEngine';
-import { MarketOpenGate } from '../market/marketOpenGate';
+import { MarketOpenGate, SESSION_SCHEDULES } from '../market/marketOpenGate';
+import { LiveObservationBuffer } from '../market/liveObservationBuffer';
+import { TimezoneContract } from '../market/timezoneUtils';
 import { FeatureContractAuditor } from './featureContract';
 
 /**
@@ -45,6 +47,7 @@ export class FeatureEngine {
 
     const validObs: PreLockObservation[] = [];
     let sessionOpenObs: PreLockObservation | undefined;
+    const schedule = SESSION_SCHEDULES[session];
 
     for (const raw of rawObservations) {
       // Zero Live-2D Invariant: Detect and strip any 2D numbers or result fields immediately
@@ -56,24 +59,42 @@ export class FeatureEngine {
         delete rawAny.result;
       }
 
+      // Reject checkpoint-only records and synthetic/mock sources
+      if (rawAny.source && (LiveObservationBuffer.isCheckpointSource(rawAny.source) || !LiveObservationBuffer.isGenuineLiveSource(rawAny.source))) {
+        continue;
+      }
+      if (rawAny.date && rawAny.date !== targetDate) {
+        continue;
+      }
+      if (rawAny.session && rawAny.session !== session) {
+        continue;
+      }
+
       // Extract time portion (HH:mm:ss)
-      let timeStr = raw.time;
+      let timeStr = (raw.time || '').trim();
       if (timeStr.includes('T')) {
         timeStr = timeStr.split('T')[1].slice(0, 8);
       } else if (timeStr.includes(' ')) {
         timeStr = timeStr.split(' ')[1].slice(0, 8);
       }
 
-      // Strict Session Window Check: Reject any observation outside [Open, Lock]
+      // Strict Session Window Check: Reject any observation outside [Open, Lock)
       if (!MarketOpenGate.isWithinObservationWindow(session, timeStr)) {
-        continue; // Exclude pre-open or post-lock data
+        continue; // Exclude pre-open or at/post-lock data
       }
 
-      // Strict Date Matching Check: If full timestamp is supplied, verify it matches targetDate
-      if (raw.timestamp) {
-        const obsDate = raw.timestamp.slice(0, 10);
-        if (obsDate !== targetDate) {
-          continue; // Exclude observations from other/future dates
+      // Strict Date & Lock-Boundary Matching Check on supplied timestamp
+      if (raw.timestamp !== undefined) {
+        if (typeof raw.timestamp !== 'string' || !raw.timestamp.trim() || Number.isNaN(Date.parse(raw.timestamp))) {
+          continue;
+        }
+        if (raw.timestamp.includes('T') || raw.timestamp.includes('Z') || raw.timestamp.includes('+')) {
+          const bkkTs = TimezoneContract.toBangkok(raw.timestamp);
+          if (bkkTs.dateStr !== targetDate || bkkTs.timeStr < schedule.openTimeString || bkkTs.timeStr >= schedule.lockTimeString) {
+            continue;
+          }
+        } else if (raw.timestamp.slice(0, 10) !== targetDate) {
+          continue;
         }
       }
 
@@ -187,7 +208,7 @@ export class FeatureEngine {
             // Anti-leakage guard: never include PM records on target date
             continue;
           }
-          if (r.time > PREDICTION_CUTOFFS.AM.timeString) {
+          if (r.time >= PREDICTION_CUTOFFS.AM.timeString) {
             continue;
           }
         }
@@ -203,7 +224,7 @@ export class FeatureEngine {
             // PM settlement is strictly in the future relative to 15:30 cutoff
             continue;
           }
-          if (r.time > PREDICTION_CUTOFFS.PM.timeString) {
+          if (r.time >= PREDICTION_CUTOFFS.PM.timeString) {
             continue;
           }
         }

@@ -9,9 +9,9 @@ interface Top10HitMissCardProps {
 export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) => {
   const { am, pm, overall, tradingDays } = summary;
 
-  const amPercent = Math.round((am.hitCount / am.total) * 100);
-  const pmPercent = Math.round((pm.hitCount / pm.total) * 100);
-  const overallPercent = Math.round((overall.hitCount / overall.total) * 100);
+  const amPercent = am.total > 0 ? Math.round((am.hitCount / am.total) * 100) : 0;
+  const pmPercent = pm.total > 0 ? Math.round((pm.hitCount / pm.total) * 100) : 0;
+  const overallPercent = overall.total > 0 ? Math.round((overall.hitCount / overall.total) * 100) : 0;
 
   return (
     <div
@@ -54,14 +54,16 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
               AM Session (12:01 PM)
             </span>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-cyan-950/80 text-cyan-300 border border-cyan-800/40">
-              {amPercent}% Rate
+              {am.total > 0 ? `${amPercent}% Rate` : '— Rate'}
             </span>
           </div>
           <div className="flex items-baseline justify-between">
             <div className="text-2xl font-black font-mono tracking-tight text-cyan-400">
               {am.ratioText}
             </div>
-            <span className="text-xs text-slate-400">5 Trading Days</span>
+            <span className="text-xs text-slate-400">
+              {am.total} Evaluated
+            </span>
           </div>
           {/* Visual Mini Progress Bar */}
           <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
@@ -79,14 +81,16 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
               PM Session (4:30 PM)
             </span>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-purple-950/80 text-purple-300 border border-purple-800/40">
-              {pmPercent}% Rate
+              {pm.total > 0 ? `${pmPercent}% Rate` : '— Rate'}
             </span>
           </div>
           <div className="flex items-baseline justify-between">
             <div className="text-2xl font-black font-mono tracking-tight text-purple-400">
               {pm.ratioText}
             </div>
-            <span className="text-xs text-slate-400">5 Trading Days</span>
+            <span className="text-xs text-slate-400">
+              {pm.total} Evaluated
+            </span>
           </div>
           {/* Visual Mini Progress Bar */}
           <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
@@ -101,17 +105,17 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
         <div className="bg-slate-900/70 border border-slate-800/90 rounded-xl p-3.5 space-y-2 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">
-              Overall (10 Sessions)
+              Overall ({overall.total} Evaluated)
             </span>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-800/40">
-              {overallPercent}% Rate
+              {overall.total > 0 ? `${overallPercent}% Rate` : '— Rate'}
             </span>
           </div>
           <div className="flex items-baseline justify-between">
             <div className="text-2xl font-black font-mono tracking-tight text-emerald-400">
               {overall.ratioText}
             </div>
-            <span className="text-xs text-slate-400">Total Consensus</span>
+            <span className="text-xs text-slate-400">Frozen Only</span>
           </div>
           {/* Visual Mini Progress Bar */}
           <div className="w-full bg-slate-800 rounded-full h-1.5 overflow-hidden">
@@ -137,7 +141,7 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
 
         {tradingDays.length === 0 ? (
           <div className="p-6 text-center bg-slate-900/40 border border-slate-800/60 rounded-xl text-xs text-slate-400">
-            Waiting for official settlement records to populate the 5-day observation window.
+            Waiting for frozen predictions paired with official settlement records to populate the 5-day observation window.
           </div>
         ) : (
           <div className="overflow-x-auto rounded-xl border border-slate-800/80">
@@ -178,10 +182,17 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
                             <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                             HIT
                           </span>
-                        ) : (
+                        ) : day.am.status === 'MISS' ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
                             <XCircle className="w-3 h-3 text-rose-400" />
                             MISS
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold font-sans bg-slate-800 text-amber-300/90 border border-slate-700"
+                            title={day.am.reason || 'Frozen prediction unavailable'}
+                          >
+                            NOT EVALUABLE
                           </span>
                         )
                       ) : (
@@ -211,10 +222,17 @@ export const Top10HitMissCard: React.FC<Top10HitMissCardProps> = ({ summary }) =
                             <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                             HIT
                           </span>
-                        ) : (
+                        ) : day.pm.status === 'MISS' ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">
                             <XCircle className="w-3 h-3 text-rose-400" />
                             MISS
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold font-sans bg-slate-800 text-amber-300/90 border border-slate-700"
+                            title={day.pm.reason || 'Frozen prediction unavailable'}
+                          >
+                            NOT EVALUABLE
                           </span>
                         )
                       ) : (

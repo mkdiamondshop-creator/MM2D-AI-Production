@@ -187,8 +187,8 @@ describe('Step 63: SET_LAST_DIGIT_V1 Production Observation (5 Trading Days)', (
     assert.equal(records.length, 10, 'Must have at most 10 sessions (5 days x 2 sessions)');
   });
 
-  // Required Test 7: AM / PM separate counts မှန်ခြင်း
-  it('7. AM / PM separate counts are correct (AM HIT: x/5, PM HIT: x/5, TOTAL HIT: x/10)', () => {
+  // Required Test 7: AM / PM separate counts with actual evaluated denominators
+  it('7. AM / PM separate counts reflect actual evaluated sessions (AM HIT: 2/2, PM HIT: 1/2, TOTAL HIT: 3/4)', () => {
     const tracker = new SetLastDigitObservationTracker('TEST_OBS_KEY_COUNTS', false);
 
     // Day 1: AM HIT, PM MISS
@@ -203,17 +203,17 @@ describe('Step 63: SET_LAST_DIGIT_V1 Production Observation (5 Trading Days)', (
     // AM: 2/2 hits
     assert.equal(summary.am.hitCount, 2);
     assert.equal(summary.am.total, 2);
-    assert.equal(summary.am.ratioText, 'AM HIT: 2/5');
+    assert.equal(summary.am.ratioText, 'AM HIT: 2/2');
 
     // PM: 1/2 hits
     assert.equal(summary.pm.hitCount, 1);
     assert.equal(summary.pm.total, 2);
-    assert.equal(summary.pm.ratioText, 'PM HIT: 1/5');
+    assert.equal(summary.pm.ratioText, 'PM HIT: 1/2');
 
     // Overall: 3/4 hits
     assert.equal(summary.overall.hitCount, 3);
     assert.equal(summary.overall.total, 4);
-    assert.equal(summary.overall.ratioText, 'TOTAL HIT: 3/10');
+    assert.equal(summary.overall.ratioText, 'TOTAL HIT: 3/4');
     assert.equal(summary.sessionCount, 4);
   });
 
@@ -238,7 +238,7 @@ describe('Step 63: SET_LAST_DIGIT_V1 Production Observation (5 Trading Days)', (
     assert.equal(result.status, 'HIT');
   });
 
-  it('10. syncFromOfficialSettlements automatically finds frozen candidates and records HIT/MISS for AM/PM', () => {
+  it('10. syncFromOfficialSettlements refuses zero-live-tick backfill (NOT_EVALUABLE) and evaluates only with genuine pre-lock live SET ticks', () => {
     const tracker = new SetLastDigitObservationTracker('TEST_OBS_KEY_SYNC_1', false);
 
     const productionRecords: VerifiedMarketRecord[] = [
@@ -250,20 +250,28 @@ describe('Step 63: SET_LAST_DIGIT_V1 Production Observation (5 Trading Days)', (
       createMockSettlement('2026-10-02', 'PM', '1,462.88', '48,000.00', '80'),
     ];
 
-    const summary = tracker.syncFromOfficialSettlements(productionRecords);
-    const records = tracker.getRecords();
-    assert.ok(records.length >= 2, 'Must record at least 2 sessions');
+    // Without live observations -> 0 evaluated HIT/MISS, all marked NOT_EVALUABLE
+    const noLiveSummary = tracker.syncFromOfficialSettlements(productionRecords);
+    assert.equal(noLiveSummary.sessionCount, 0);
+    assert.equal(noLiveSummary.am.total, 0);
+    assert.equal(noLiveSummary.pm.total, 0);
+    assert.equal(noLiveSummary.notEvaluableRecords.length, 6);
 
-    const amRec = records.find((r) => r.date === '2026-10-02' && r.session === 'AM');
-    const pmRec = records.find((r) => r.date === '2026-10-02' && r.session === 'PM');
+    // With genuine pre-lock live observations supplied for 2026-10-02 AM/PM -> those 2 evaluate
+    const liveMap = new Map<string, Array<{ set: number; time: string }>>([
+      ['2026-10-02_AM', [{ set: 1460.55, time: '11:45:00' }]],
+      ['2026-10-02_PM', [{ set: 1462.10, time: '15:45:00' }]],
+    ]);
+    const withLiveSummary = tracker.syncFromOfficialSettlements(productionRecords, liveMap);
+    assert.equal(withLiveSummary.am.total, 1);
+    assert.equal(withLiveSummary.pm.total, 1);
+    assert.equal(withLiveSummary.overall.total, 2);
 
+    const amRec = withLiveSummary.records.find((r) => r.date === '2026-10-02' && r.session === 'AM');
+    const pmRec = withLiveSummary.records.find((r) => r.date === '2026-10-02' && r.session === 'PM');
     assert.ok(amRec !== undefined);
     assert.ok(pmRec !== undefined);
     assert.equal(amRec!.officialSetLastDigit, '5');
     assert.equal(pmRec!.officialSetLastDigit, '8');
-    assert.ok(['HIT', 'MISS'].includes(amRec!.status));
-    assert.ok(['HIT', 'MISS'].includes(pmRec!.status));
-    assert.ok(summary.am.total >= 1);
-    assert.ok(summary.pm.total >= 1);
   });
 });

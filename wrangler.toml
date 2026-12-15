@@ -10,3 +10,9 @@ crons = ["* * * * *"]
 binding = "DB"
 database_name = "mm2d-production-db"
 database_id = "90c35a0d-dcd3-48fd-90d4-11a73a0c2331"
+
+[previews]
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "mm2d-preview-db"
+database_id = "d5477436-3e3f-49be-a37e-cfb4006698be"

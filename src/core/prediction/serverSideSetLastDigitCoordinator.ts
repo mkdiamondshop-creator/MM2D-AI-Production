@@ -12,6 +12,13 @@ export interface CoordinatorSetLastDigitOptions {
   overrideMarketGate?: boolean;
 }
 
+export interface ReadOnlySetLastDigitOptions {
+  targetDate?: string;
+  session?: MarketSession;
+  /** Internal clock reference for unit tests; never exposed via HTTP query parameters. */
+  referenceClock?: Date | string;
+}
+
 export interface ServerSideSetLastDigitResult {
   success: boolean;
   date: string;
@@ -124,7 +131,38 @@ export class ServerSideSetLastDigitCoordinator {
         candidateList = [];
       }
 
-      // Check if official settlement arrived and needs HIT/MISS evaluation
+      const hasExistingSettlement =
+        Boolean(existing.settlementStatus && existing.settlementStatus.trim() !== '') ||
+        Boolean(existing.settlementLastDigit && existing.settlementLastDigit.trim() !== '') ||
+        existing.status === 'SETTLED';
+
+      if (hasExistingSettlement) {
+        return {
+          success: true,
+          date: targetDate,
+          session,
+          status: 'SETTLED',
+          isLocked: true,
+          lockTime,
+          lockTimestamp: existing.frozenAt,
+          candidates: candidateList,
+          candidateCount: candidateList.length,
+          primaryDigit: existing.primaryDigit,
+          liveSetObserved: existing.observedSet,
+          liveObservationCount: existing.liveObservationsCount,
+          settlement:
+            existing.settlementLastDigit &&
+            (existing.settlementStatus === 'HIT' || existing.settlementStatus === 'MISS')
+              ? {
+                  officialSetLastDigit: existing.settlementLastDigit,
+                  status: existing.settlementStatus,
+                }
+              : null,
+          signalRecord: existing,
+        };
+      }
+
+      // Check if official settlement arrived and needs initial HIT/MISS evaluation
       if (officialSettlement) {
         const rawSet = officialSettlement.setRaw || officialSettlement.setNumeric;
         const officialDigit = extractSetLastDigit(rawSet);
@@ -133,21 +171,57 @@ export class ServerSideSetLastDigitCoordinator {
           const isHit = candidateList.includes(officialDigit);
           const evalStatus = isHit ? 'HIT' : 'MISS';
 
-          // Update record if not yet marked as settled in D1
-          if (existing.settlementStatus !== evalStatus || existing.status !== 'SETTLED') {
-            await d1.storeSetLastDigitSignal({
+          const settleWrite = await d1.recordSetLastDigitSettlement({
+            date: targetDate,
+            session,
+            settlementLastDigit: officialDigit,
+            settlementStatus: evalStatus,
+          });
+
+          if (settleWrite.rejected) {
+            const authoritative = await d1.getSetLastDigitSignal(targetDate, session);
+            if (
+              authoritative &&
+              authoritative.settlementLastDigit &&
+              (authoritative.settlementStatus === 'HIT' || authoritative.settlementStatus === 'MISS')
+            ) {
+              return {
+                success: true,
+                date: targetDate,
+                session,
+                status: 'SETTLED',
+                isLocked: true,
+                lockTime,
+                lockTimestamp: authoritative.frozenAt,
+                candidates: candidateList,
+                candidateCount: candidateList.length,
+                primaryDigit: authoritative.primaryDigit,
+                liveSetObserved: authoritative.observedSet,
+                liveObservationCount: authoritative.liveObservationsCount,
+                settlement: {
+                  officialSetLastDigit: authoritative.settlementLastDigit,
+                  status: authoritative.settlementStatus,
+                },
+                signalRecord: authoritative,
+              };
+            }
+
+            return {
+              success: true,
               date: targetDate,
               session,
-              status: 'SETTLED',
-              isFrozen: true,
-              frozenAt: existing.frozenAt,
+              status: 'FINAL_LOCKED',
+              isLocked: true,
+              lockTime,
+              lockTimestamp: existing.frozenAt,
               candidates: candidateList,
+              candidateCount: candidateList.length,
               primaryDigit: existing.primaryDigit,
-              observedSet: existing.observedSet,
-              liveObservationsCount: existing.liveObservationsCount,
-              settlementLastDigit: officialDigit,
-              settlementStatus: evalStatus,
-            });
+              liveSetObserved: existing.observedSet,
+              liveObservationCount: existing.liveObservationsCount,
+              settlement: null,
+              signalRecord: authoritative || existing,
+            };
           }
 
           return {
@@ -219,7 +293,7 @@ export class ServerSideSetLastDigitCoordinator {
       if (typeof obs.set !== 'number' || !Number.isFinite(obs.set) || obs.set < 100) {
         return false;
       }
-      if (obs.time > lockTime) return false;
+      if (!obs.time || obs.time < openTime || obs.time >= lockTime) return false;
       return true;
     });
 
@@ -249,6 +323,24 @@ export class ServerSideSetLastDigitCoordinator {
     }
 
     // 2c. At or after Lock (Freeze Boundary):
+    // Never generate or persist a zero-live-tick historical signal without genuine pre-lock live observations.
+    if (eligibleTicks.length === 0) {
+      return {
+        success: true,
+        date: targetDate,
+        session,
+        status: 'WAITING_FOR_MARKET_OPEN',
+        isLocked: true,
+        lockTime,
+        lockTimestamp,
+        candidates: [],
+        candidateCount: 0,
+        primaryDigit: '',
+        liveSetObserved: null,
+        liveObservationCount: 0,
+      };
+    }
+
     // Calculate final 1–3 candidate digits deterministically and freeze them.
     const historicalRecords = await d1.queryVerifiedRecords({ limit: 1000 });
     const liveObsInput = eligibleTicks.map((t) => ({
@@ -375,5 +467,278 @@ export class ServerSideSetLastDigitCoordinator {
       const pmResult = await this.coordinateSession(d1, 'PM', options);
       return { date: targetDate, amResult, pmResult };
     }
+  }
+
+  /**
+   * Strictly read-only session signal retrieval for public GET API / UI polling.
+   * Guarantees zero D1 writes, zero SetLastDigitSignalV1.predict() calls,
+   * zero pre-lock candidate exposure, and zero gate/clock overrides.
+   */
+  public static async getReadOnlySessionSignal(
+    d1: D1StorageAdapter,
+    session: MarketSession,
+    options?: ReadOnlySetLastDigitOptions
+  ): Promise<ServerSideSetLastDigitResult> {
+    const nowBkk = TimezoneContract.toBangkok(options?.referenceClock || new Date());
+    const targetDate = options?.targetDate || nowBkk.dateStr;
+    const currentTime = nowBkk.timeStr;
+
+    const openTime = session === 'AM' ? '10:00:00' : '14:00:00';
+    const lockTime = session === 'AM' ? '12:00:00' : '16:00:00';
+    const lockTimestamp = `${targetDate}T${lockTime}+07:00`;
+
+    // 0. Strict Calendar / Trading Day Gate (never overridable on read-only path)
+    const tradingDayEval = MarketCalendar.isTradingDay(targetDate);
+    if (!tradingDayEval.isTradingDay) {
+      return {
+        success: true,
+        date: targetDate,
+        session,
+        status: 'MARKET_CLOSED',
+        isLocked: true,
+        lockTime,
+        lockTimestamp,
+        candidates: [],
+        candidateCount: 0,
+        primaryDigit: '',
+        liveSetObserved: null,
+        liveObservationCount: 0,
+        marketClosedReason: tradingDayEval.reason,
+      };
+    }
+
+    const isToday = targetDate === nowBkk.dateStr;
+    const isFutureDate = targetDate > nowBkk.dateStr;
+    const isPastDate = targetDate < nowBkk.dateStr;
+
+    // 0b. Future trading date -> strictly waiting for market open, no candidates
+    if (isFutureDate) {
+      return {
+        success: true,
+        date: targetDate,
+        session,
+        status: 'WAITING_FOR_MARKET_OPEN',
+        isLocked: false,
+        lockTime,
+        lockTimestamp,
+        candidates: [],
+        candidateCount: 0,
+        primaryDigit: '',
+        liveSetObserved: null,
+        liveObservationCount: 0,
+      };
+    }
+
+    // 0c. Session Visibility Gate: During AM hours, PM signal lifecycle is not active
+    if (isToday && session === 'PM' && currentTime < '12:01:00') {
+      return {
+        success: true,
+        date: targetDate,
+        session: 'PM',
+        status: 'WAITING_FOR_MARKET_OPEN',
+        isLocked: false,
+        lockTime: '16:00:00',
+        lockTimestamp,
+        candidates: [],
+        candidateCount: 0,
+        primaryDigit: '',
+        liveSetObserved: null,
+        liveObservationCount: 0,
+        marketClosedReason: 'PM session is waiting for afternoon market open (14:00 BKK)',
+      };
+    }
+
+    const isBeforeOpen = isToday && currentTime < openTime;
+    const isAtOrAfterLock = isPastDate || (isToday && currentTime >= lockTime);
+
+    // 1. Pre-lock states: never expose candidates before configured AM/PM lock
+    if (!isAtOrAfterLock) {
+      if (isBeforeOpen) {
+        return {
+          success: true,
+          date: targetDate,
+          session,
+          status: 'WAITING_FOR_MARKET_OPEN',
+          isLocked: false,
+          lockTime,
+          lockTimestamp,
+          candidates: [],
+          candidateCount: 0,
+          primaryDigit: '',
+          liveSetObserved: null,
+          liveObservationCount: 0,
+        };
+      }
+
+      const rawObservations = await d1.queryLiveObservations({ date: targetDate, session });
+      const eligibleTicks = rawObservations.filter((obs) => {
+        if (typeof obs.set !== 'number' || !Number.isFinite(obs.set) || obs.set < 100) {
+          return false;
+        }
+        if (!obs.time || obs.time < openTime || obs.time >= lockTime) return false;
+        return true;
+      });
+      const liveCount = eligibleTicks.length;
+      const latestTick = liveCount > 0 ? eligibleTicks[liveCount - 1] : null;
+      const liveSet = latestTick ? latestTick.set : null;
+
+      return {
+        success: true,
+        date: targetDate,
+        session,
+        status: 'LIVE_ANALYSIS',
+        isLocked: false,
+        lockTime,
+        lockTimestamp,
+        candidates: [], // Strictly hidden before lock
+        candidateCount: 0,
+        primaryDigit: '',
+        liveSetObserved: liveSet,
+        liveObservationCount: liveCount,
+      };
+    }
+
+    // 2. At/after lock: read stored frozen signal from D1 without mutating it
+    const existing = await d1.getSetLastDigitSignal(targetDate, session);
+
+    if (existing && existing.isFrozen === 1) {
+      let candidateList: string[] = [];
+      try {
+        const parsed = JSON.parse(existing.candidatesJson || '[]');
+        if (Array.isArray(parsed)) {
+          candidateList = parsed.map((c) => String(c));
+        }
+      } catch {
+        candidateList = [];
+      }
+
+      const hasStoredSettlement =
+        Boolean(existing.settlementLastDigit && existing.settlementLastDigit.trim() !== '') &&
+        (existing.settlementStatus === 'HIT' || existing.settlementStatus === 'MISS');
+
+      if (hasStoredSettlement || existing.status === 'SETTLED') {
+        return {
+          success: true,
+          date: targetDate,
+          session,
+          status: 'SETTLED',
+          isLocked: true,
+          lockTime,
+          lockTimestamp: existing.frozenAt,
+          candidates: candidateList,
+          candidateCount: candidateList.length,
+          primaryDigit: existing.primaryDigit,
+          liveSetObserved: existing.observedSet,
+          liveObservationCount: existing.liveObservationsCount,
+          settlement:
+            existing.settlementLastDigit &&
+            (existing.settlementStatus === 'HIT' || existing.settlementStatus === 'MISS')
+              ? {
+                  officialSetLastDigit: existing.settlementLastDigit,
+                  status: existing.settlementStatus,
+                }
+              : null,
+          signalRecord: existing,
+        };
+      }
+
+      // Compute read-only SETTLED display if official settlement is already in D1 verified_market_records (zero writes)
+      const settlements = await d1.queryVerifiedRecords({ date: targetDate, session, limit: 10 });
+      const officialSettlement = settlements.find(
+        (r) => Boolean(r.isSettlement) && (r.setRaw || r.setNumeric !== undefined)
+      );
+      if (officialSettlement) {
+        const rawSet = officialSettlement.setRaw || officialSettlement.setNumeric;
+        const officialDigit = extractSetLastDigit(rawSet);
+        if (officialDigit && /^\d$/.test(officialDigit)) {
+          const evalStatus: 'HIT' | 'MISS' = candidateList.includes(officialDigit) ? 'HIT' : 'MISS';
+          return {
+            success: true,
+            date: targetDate,
+            session,
+            status: 'SETTLED',
+            isLocked: true,
+            lockTime,
+            lockTimestamp: existing.frozenAt,
+            candidates: candidateList,
+            candidateCount: candidateList.length,
+            primaryDigit: existing.primaryDigit,
+            liveSetObserved: existing.observedSet,
+            liveObservationCount: existing.liveObservationsCount,
+            settlement: {
+              officialSetLastDigit: officialDigit,
+              status: evalStatus,
+            },
+            signalRecord: existing,
+          };
+        }
+      }
+
+      return {
+        success: true,
+        date: targetDate,
+        session,
+        status: 'FINAL_LOCKED',
+        isLocked: true,
+        lockTime,
+        lockTimestamp: existing.frozenAt,
+        candidates: candidateList,
+        candidateCount: candidateList.length,
+        primaryDigit: existing.primaryDigit,
+        liveSetObserved: existing.observedSet,
+        liveObservationCount: existing.liveObservationsCount,
+        settlement: null,
+        signalRecord: existing,
+      };
+    }
+
+    // 3. No frozen signal exists after lock: never generate/freeze on GET
+    return {
+      success: true,
+      date: targetDate,
+      session,
+      status: 'WAITING_FOR_MARKET_OPEN',
+      isLocked: true,
+      lockTime,
+      lockTimestamp,
+      candidates: [],
+      candidateCount: 0,
+      primaryDigit: '',
+      liveSetObserved: null,
+      liveObservationCount: 0,
+    };
+  }
+
+  /**
+   * Strictly read-only active cycle view matching GET /api/set-last-digit/signal contract.
+   */
+  public static async getReadOnlyActiveCycle(
+    d1: D1StorageAdapter,
+    options?: ReadOnlySetLastDigitOptions
+  ): Promise<{
+    date: string;
+    amResult?: ServerSideSetLastDigitResult;
+    pmResult?: ServerSideSetLastDigitResult;
+  }> {
+    const nowBkk = TimezoneContract.toBangkok(options?.referenceClock || new Date());
+    const targetDate = options?.targetDate || nowBkk.dateStr;
+    const currentTime = nowBkk.timeStr;
+
+    if (options?.session) {
+      const res = await this.getReadOnlySessionSignal(d1, options.session, options);
+      return {
+        date: targetDate,
+        ...(options.session === 'AM' ? { amResult: res } : { pmResult: res }),
+      };
+    }
+
+    if (targetDate === nowBkk.dateStr && currentTime < '12:01:00') {
+      const amResult = await this.getReadOnlySessionSignal(d1, 'AM', options);
+      return { date: targetDate, amResult };
+    }
+
+    const amResult = await this.getReadOnlySessionSignal(d1, 'AM', options);
+    const pmResult = await this.getReadOnlySessionSignal(d1, 'PM', options);
+    return { date: targetDate, amResult, pmResult };
   }
 }
